@@ -4090,6 +4090,24 @@ function getHomeWotdPool() {
     return out;
 }
 
+// Shrinks long words to fit on one line inside a fixed-height slot, so the
+// card (and everything below it) never changes size when the word changes.
+function fitHomeWord(el) {
+    el.style.fontSize = '';
+    const max = parseFloat(getComputedStyle(el).fontSize) || 56;
+    const avail = el.clientWidth;
+    if (!avail) return;
+    let size = max;
+    while (el.scrollWidth > avail && size > 22) {
+        size -= 2;
+        el.style.fontSize = size + 'px';
+    }
+}
+window.addEventListener('resize', () => {
+    const el = document.getElementById('home-wotd-word');
+    if (el) fitHomeWord(el);
+});
+
 function renderHomeWordOfDay(shuffle) {
     const pool = getHomeWotdPool();
     if (!pool.length) return;
@@ -4109,7 +4127,7 @@ function renderHomeWordOfDay(shuffle) {
         const defEl = document.getElementById('home-wotd-def');
         const showEl = document.getElementById('home-wotd-show');
         const cleanWord = String(w.word).replace(/\s*\(.*?\)\s*$/, '');
-        if (wordEl) wordEl.textContent = cleanWord;
+        if (wordEl) { wordEl.textContent = cleanWord; fitHomeWord(wordEl); }
         if (typeEl) typeEl.textContent = w.type || '';
         if (defEl) defEl.textContent = w.def.replace(/\.?\s*$/, '.');
         if (showEl) showEl.textContent = w.show ? `Clip from ${w.show}` : '';

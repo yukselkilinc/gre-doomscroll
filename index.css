@@ -1005,17 +1005,6 @@ body.comments-open #comments-mute-btn {
   font-size: 22px;
   letter-spacing: -0.01em;
 }
-.home-brand-tag {
-  margin-left: auto;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  padding: 5px 10px;
-  border-radius: 999px;
-  color: var(--home-accent-soft);
-  border: 1px solid rgba(45, 212, 191, 0.35);
-  background: rgba(45, 212, 191, 0.08);
-}
 
 /* Word of the day */
 .home-hero {
@@ -1063,17 +1052,22 @@ body.comments-open #comments-mute-btn {
 .home-icon-btn:active { transform: scale(0.92) rotate(-20deg); }
 
 .home-word {
+  white-space: nowrap;
   font-family: 'Playfair Display', Georgia, serif;
   font-weight: 900;
   font-size: clamp(44px, 13vw, 60px);
-  line-height: 1;
+  --word-slot: clamp(50px, 14.5vw, 66px);
+  height: var(--word-slot);
+  line-height: var(--word-slot);
   letter-spacing: -0.02em;
   margin: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
 .home-word-meta {
   margin-top: 10px;
+  height: 1.4em;
+  line-height: 1.4;
   font-family: 'Lora', Georgia, serif;
   font-style: italic;
   font-size: 14px;
@@ -1083,10 +1077,19 @@ body.comments-open #comments-mute-btn {
   margin-top: 10px;
   font-size: 15px;
   line-height: 1.55;
+  /* Fixed 3-line box so a long or short definition never moves the page */
+  height: calc(1.55em * 3);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   color: rgba(244, 247, 246, 0.82);
 }
-.home-word-show { margin-top: 12px; font-size: 12px; color: var(--home-faint); }
-.home-word-show:empty { display: none; }
+.home-word-show {
+  margin-top: 12px; font-size: 12px; line-height: 1.4; height: 1.4em;
+  color: var(--home-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .home-hero.is-swapping .home-word,
 .home-hero.is-swapping .home-word-def { opacity: 0; transform: translateY(6px); }
 
@@ -1164,7 +1167,7 @@ body.comments-open #comments-mute-btn {
 @media (max-height: 720px) {
   .home-wrap { gap: 16px; }
   .home-hero { padding: 18px 18px 20px; }
-  .home-word { font-size: clamp(38px, 11vw, 50px); }
+  .home-word { font-size: clamp(38px, 11vw, 50px); --word-slot: clamp(44px, 12.5vw, 56px); }
   .home-word-def { font-size: 14px; }
 }
 
