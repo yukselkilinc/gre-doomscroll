@@ -1,4 +1,7 @@
-const CACHE_NAME = 'gre-doomscroll';
+// Bump CACHE_VERSION on every deploy. The old worker was cache-first under a
+// fixed name, so phones kept running stale index.js/index.css forever.
+const CACHE_VERSION = 'v2-2026-12-08';
+const CACHE_NAME = `gre-doomscroll-${CACHE_VERSION}`;
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -6,38 +9,41 @@ const ASSETS_TO_CACHE = [
   './index.css',
   './database.js',
   './manifest.json',
-  './icon.svg',
-  'https://cdn.tailwindcss.com'
+  './icon.svg'
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => {
-        return cache.addAll(ASSETS_TO_CACHE);
-      })
-  );
-});
-
-self.addEventListener('fetch', (event) => {
-  event.respondWith(
-    caches.match(event.request)
-      .then((response) => {
-        return response || fetch(event.request);
-      })
-  );
+  self.skipWaiting();
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE)));
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames.map((cache) => {
-          if (cache !== CACHE_NAME) {
-            return caches.delete(cache);
-          }
-        })
-      );
-    })
+    caches.keys()
+      .then((names) => Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n))))
+      .then(() => self.clients.claim())
+  );
+});
+
+// Network-first for app files (so updates land immediately), cache as offline
+// fallback. Video files and range requests are never intercepted: letting the
+// browser stream them directly is what keeps clip start-up fast.
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  if (req.headers.has('range')) return;
+  const url = new URL(req.url);
+  if (/\.(mp4|mov|m4v|webm|mkv)$/i.test(url.pathname)) return;
+
+  event.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok && url.origin === self.location.origin) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then((r) => r || caches.match('./index.html')))
   );
 });

@@ -36,7 +36,7 @@ let commentsCardIndex = -1;
 // Debounce handle used to "settle" fast/flicked scrolling before we commit to
 // switching the active video (see setupScrollListener below).
 let scrollSettleTimer = null;
-const SCROLL_SETTLE_DELAY = 90; // ms
+const SCROLL_SETTLE_DELAY = 50; // ms (neighbours are pre-decoded, so this can be short)
 
 // O(1) lookup for a reel-card element by index (replaces document.querySelectorAll('.reel-card')[idx])
 function getCardEl(idx) {
@@ -530,6 +530,7 @@ function createReelCardElement(w, idx) {
 // recently used one) and reparents it into its container; leaving cards return
 // their element to the pool instead of destroying it.
 let videoPool = [];
+const VIDEO_POOL_SIZE = 4; // active reel + 2 neighbours + 1 spare (import / jump)
 let cardVideoMap = new Map(); // cardIndex -> the pooled <video> element attached to it
 
 function pooledVideoAssignedIndex(video) {
@@ -974,6 +975,7 @@ function toggleAudioMute(e, index) {
 // Synchronous mobile audio unlocker on touch/click gestures
 function unlockMobileAudio() {
     userHasInteracted = true;
+    blessVideoPool();
     if (isAppMuted) return;
     const card = getCardEl(currentIndex);
     if (card) {
@@ -1184,13 +1186,12 @@ function updateAllPlayIconVisibilities() {
     indices.forEach(idx => updatePlayIconVisibility(idx));
 }
 
-// Soft play/pause for the CURRENTLY ACTIVE reel: instead of calling the real
-// HTMLMediaElement pause()/play() - which tears down and re-establishes the
-// audio output session, the ~0.5s silent gap on resume - we freeze playback
-// by setting playbackRate to 0 and resume by restoring it. video.paused stays
-// false throughout (the decode/audio pipeline never actually stops), so
-// sound comes back the instant playbackRate is restored, matching the
-// spam-pause/play feel of native apps.
+// Play/pause for the CURRENTLY ACTIVE reel.
+// NOTE: the old "soft pause" (playbackRate = 0) is gone. On iOS WebKit, flipping
+// playbackRate 0 <-> 1 rapidly desyncs AVPlayer's audio renderer, which is the
+// "sound disappears when I spam play/pause" bug. Instagram/TikTok just use the
+// real pause()/play() - called synchronously INSIDE the tap handler so the
+// browser counts it as user-initiated and never blocks audio.
 function togglePlayPauseSoft(index) {
     if (isMuteButtonPressed) return;
     const card = getCardEl(index);
@@ -1198,21 +1199,96 @@ function togglePlayPauseSoft(index) {
     const video = card.querySelector('.reel-video');
     if (!video || video.classList.contains('hidden')) return;
 
-    if (reelPauseStates[index]) {
-        // Resume
+    if (reelPauseStates[index] || video.paused) {
         reelPauseStates[index] = false;
-        setPlaybackRate(video, (speedLocked && index === currentIndex) ? 2 : 1);
-        if (video.paused) {
-            // Only true if the element was ever hard-paused elsewhere (e.g. a
-            // freshly attached reel that never started) - fall back to play().
-            video.play().catch(() => {});
-        }
+        startReelPlayback(video, index);
     } else {
-        // Pause (soft freeze - see comment above)
         reelPauseStates[index] = true;
-        setPlaybackRate(video, 0);
+        video.pause();
     }
     updatePlayIconVisibility(index);
+}
+
+// Starts (or resumes) a reel with sound in a single play() call - no
+// muted-start-then-unmute dance, which on iOS can leave a reel silent or
+// even pause it again. Muted is only a fallback if the browser refuses
+// unmuted playback (e.g. before the user has ever touched the page); the
+// next tap anywhere then restores sound via unlockMobileAudio.
+function startReelPlayback(video, index) {
+    if (!video) return;
+    const wantRate = (speedLocked && index === currentIndex) ? 2 : 1;
+    if (video.playbackRate !== wantRate) setPlaybackRate(video, wantRate);
+    video.muted = isAppMuted;
+    video.volume = 1.0;
+    if (!video.paused) return;
+    const p = video.play();
+    if (p && p.catch) {
+        p.then(() => {
+            if (index !== activeTargetIndex && index !== currentIndex) {
+                video.muted = true;
+                video.pause();
+            }
+        }).catch(err => {
+            if (err && err.name === 'NotAllowedError' && !video.muted) {
+                video.muted = true;
+                video.play().catch(() => {});
+            }
+        });
+    }
+}
+
+// Once per session, on the first real tap, "bless" every pooled <video> by
+// calling play() on it inside that gesture. iOS Safari then lets those exact
+// elements play WITH sound later even when play() comes from scrolling (an
+// IntersectionObserver callback), which is how reels start instantly with
+// audio after a swipe instead of starting muted and unmuting late.
+let videoPoolBlessed = false;
+function blessVideoPool() {
+    if (videoPoolBlessed) return;
+    videoPoolBlessed = true;
+    while (videoPool.length < VIDEO_POOL_SIZE) videoPool.push(createPooledVideoElement());
+    videoPool.forEach(v => {
+        // The active reel is handled by the tap's own play/pause toggle, which
+        // blesses it too - touching it here would race that toggle.
+        if (!v.paused || pooledVideoAssignedIndex(v) === currentIndex) return;
+        const hadSrc = v.hasAttribute('src');
+        const wasMuted = v.muted;
+        v.muted = true;
+        const p = v.play();
+        if (p && p.then) {
+            p.then(() => {
+                const idx = pooledVideoAssignedIndex(v);
+                if (idx !== currentIndex || reelPauseStates[idx]) v.pause();
+                v.muted = idx === currentIndex ? isAppMuted : wasMuted;
+            }).catch(() => { v.muted = wasMuted; });
+        }
+        if (!hadSrc) { try { v.pause(); } catch (e) {} }
+    });
+}
+
+// Decodes the first frame of a neighbouring reel ahead of time. iOS largely
+// ignores preload="auto", so without this the next reel shows black and only
+// starts fetching/decoding when you land on it - the "starts late" feeling.
+// A muted play() immediately followed by pause() forces the decoder to
+// buffer and paint frame 0, so the swipe reveals a ready picture and play()
+// is near-instant.
+function warmUpVideo(video) {
+    if (!video || !video.src) return;
+    if (video.dataset.warmedSrc === video.src) return;
+    video.dataset.warmedSrc = video.src;
+    if (video.readyState >= 2) return;
+    const assigned = pooledVideoAssignedIndex(video);
+    video.muted = true;
+    const p = video.play();
+    if (p && p.then) {
+        p.then(() => {
+            if (pooledVideoAssignedIndex(video) !== assigned) return;
+            if (assigned !== currentIndex) {
+                video.pause();
+                if (video.currentTime > 0) { try { video.currentTime = 0; } catch (e) {} markLegitSeek(video); }
+            }
+        }).catch(() => {});
+    }
 }
 
 let activeTargetIndex = -1;
@@ -1297,43 +1373,22 @@ function playActiveVideo(index) {
                     try { video.currentTime = 0; } catch (e) {}
                     markLegitSeek(video);
                 }
-
-                // Mobile browsers (notably Safari) reliably allow MUTED autoplay even
-                // when it's not triggered by a direct tap - e.g. fired from an
-                // IntersectionObserver during scroll momentum - but frequently BLOCK
-                // unmuted autoplay in that same situation. Starting the attempt
-                // unmuted (as this used to) meant play() itself could get rejected
-                // outright, leaving the reel silently paused with no automatic way
-                // to recover short of a manual tap. So: always kick off playback
-                // muted (this essentially never fails), then unmute immediately
-                // once it's actually playing - browsers permit toggling .muted on
-                // an already-playing element, since that isn't "initiating audible
-                // autoplay" the way starting playback unmuted is.
-                video.defaultMuted = true;
-                video.muted = true;
-
-                const playPromise = video.play();
-                if (playPromise !== undefined) {
-                    playPromise.then(() => {
-                        if (idx !== activeTargetIndex) {
-                            video.muted = true;
-                            video.pause();
-                        } else if (!isAppMuted) {
-                            video.muted = false;
-                            video.volume = 1.0;
-                        }
-                    }).catch(() => {
-                        // A genuine failure (not an autoplay-policy block, since we
-                        // started muted) - the self-healing watchdog below retries.
-                    });
-                }
+                // Single unmuted play() (pooled elements were blessed on the
+                // first tap, so this is allowed even from a scroll callback).
+                startReelPlayback(video, idx);
                 updatePlayIconVisibility(idx);
             }
         } else {
-            // ADJACENT PREBUFFERED REELS (index - 1, index + 1)
+            // ADJACENT PREBUFFERED REELS (index - 1, index + 1): rewind and
+            // pre-decode their first frame so the next swipe is instant.
             video.preload = 'auto';
             video.muted = true;
             if (!video.paused) video.pause();
+            if (video.currentTime > 0 && reelSavedTimes[idx] === undefined) {
+                try { video.currentTime = 0; } catch (e) {}
+                markLegitSeek(video);
+            }
+            warmUpVideo(video);
             updatePlayIconVisibility(idx);
         }
     });
@@ -1353,20 +1408,9 @@ function playActiveVideo(index) {
         if (index !== currentIndex || index !== activeTargetIndex || commentsOpen) return;
         if (reelPauseStates[index]) return;
         const video = cardVideoMap.get(index);
-        if (video && video.paused && video.src) {
-            video.muted = true; // guaranteed-to-succeed retry; unmute once actually playing
-            const retry = video.play();
-            if (retry !== undefined) {
-                retry.then(() => {
-                    if (index === currentIndex && index === activeTargetIndex && !isAppMuted) {
-                        video.muted = false;
-                        video.volume = 1.0;
-                    }
-                }).catch(() => {});
-            }
-        }
+        if (video && video.paused && video.src) startReelPlayback(video, index);
         updatePlayIconVisibility(index);
-    }, 500);
+    }, 400);
 }
 
 // Click to play/pause functionality
@@ -1653,11 +1697,9 @@ function cancelActiveHold() {
         setSpeedDisclaimer(idx, null);
         setPlaybackRate(video, speedLocked ? 2 : 1);
     } else if (zone === 'pause' && video && !holdPauseWasAlreadyPaused && !reelPauseStates[idx]) {
-        // A hold-to-pause froze the frame (rate=0) and got interrupted before
-        // a normal release - restore normal playback since the user never
-        // explicitly paused this reel.
-        setPlaybackRate(video, (speedLocked && idx === currentIndex) ? 2 : 1);
-        if (video.paused) video.play().catch(() => {});
+        // A hold-to-pause got interrupted before a normal release - restore
+        // playback since the user never explicitly paused this reel.
+        startReelPlayback(video, idx);
     }
     holdActive = false;
     holdIndex = -1;
@@ -1671,10 +1713,9 @@ function triggerHoldPause(index) {
     const card = getCardEl(index);
     if (!card) return;
     const video = card.querySelector('.reel-video');
-    // Soft-pause (rate=0) rather than a real .pause() - keeps the audio
-    // session alive so releasing the hold resumes sound instantly.
+    // Real pause (rate=0 freezing desyncs audio on iOS - see togglePlayPauseSoft).
     if (!holdPauseWasAlreadyPaused && video) {
-        setPlaybackRate(video, 0);
+        video.pause();
     }
     setCardHoldUIHidden(card, true);
 }
@@ -1794,8 +1835,7 @@ function resolveHoldGesture(index) {
         if (card) setCardHoldUIHidden(card, false);
         const video = card ? card.querySelector('.reel-video') : null;
         if (!wasAlreadyPaused && video) {
-            setPlaybackRate(video, (speedLocked && index === currentIndex) ? 2 : 1);
-            if (video.paused) video.play().catch(() => {}); // fallback for a genuinely-paused element
+            startReelPlayback(video, index); // runs inside pointerup = user gesture, so sound is kept
         }
         return true; // a genuine hold already fired - don't also run a tap
     }
@@ -1942,9 +1982,14 @@ function onCardUp(e, index) {
         }
         lastTap = 0;
         lastTapIndex = -1;
+        // The first tap already toggled play/pause instantly - undo it so a
+        // double-tap only likes (same as Instagram/TikTok).
+        togglePlayPauseSoft(index);
         handleDoubleTapLike(e, index);
     } else {
-        // Single tap: delay play/pause toggle by 220ms so a 2nd tap in the same spot turns it into a double-tap like.
+        // Single tap: toggle IMMEDIATELY, inside the gesture. The old 220ms
+        // setTimeout both felt laggy and moved play() outside the user
+        // gesture, which is why iOS sometimes resumed without sound.
         if (tapTimeout) {
             clearTimeout(tapTimeout);
             tapTimeout = null;
@@ -1953,11 +1998,7 @@ function onCardUp(e, index) {
         lastTapX = x;
         lastTapY = y;
         lastTapIndex = index;
-
-        tapTimeout = setTimeout(() => {
-            tapTimeout = null;
-            togglePlayPauseSoft(index);
-        }, 220);
+        togglePlayPauseSoft(index);
     }
 }
 
@@ -4009,7 +4050,85 @@ function updateHomeStats() {
     if (homeStatBookmarked && homeStatBookmarked.querySelector('span')) homeStatBookmarked.querySelector('span').textContent = savedCount;
     if (homeStatLearned && homeStatLearned.querySelector('span')) homeStatLearned.querySelector('span').textContent = learnedWords;
     if (homeStatLiked && homeStatLiked.querySelector('span')) homeStatLiked.querySelector('span').textContent = likedCount;
+
+    const pct = totalWords > 0 ? Math.min(100, Math.round((learnedWords / totalWords) * 100)) : 0;
+    const pctEl = document.getElementById('home-progress-pct');
+    const fillEl = document.getElementById('home-progress-fill');
+    if (pctEl) pctEl.textContent = totalWords > 0 ? `${pct}% learned` : 'Import clips to begin';
+    if (fillEl) fillEl.style.width = pct + '%';
+
+    if (!homeWotdRendered) renderHomeWordOfDay(false);
 }
+
+// --- Home: word of the day --------------------------------------------------
+// Picks from words that have a clip, deterministically per calendar day, so
+// the home screen always opens on a real word from the deck. The shuffle
+// button cycles to a random one.
+let homeWotdRendered = false;
+let homeWotdPool = null;
+let homeWotdIndex = -1;
+
+function getHomeWotdPool() {
+    if (homeWotdPool) return homeWotdPool;
+    const out = [];
+    const seen = new Set();
+    try {
+        const db = (typeof coreDatabase !== 'undefined') ? coreDatabase : {};
+        const hasClipSet = (typeof VIDEO_WORDS_SET !== 'undefined') ? VIDEO_WORDS_SET : null;
+        Object.values(db).forEach(list => {
+            (Array.isArray(list) ? list : []).forEach(w => {
+                if (!w || !w.word || !w.def) return;
+                const key = String(w.word).toLowerCase();
+                if (seen.has(key)) return;
+                if (hasClipSet && !hasClipSet.has(key)) return;
+                seen.add(key);
+                out.push(w);
+            });
+        });
+    } catch (e) {}
+    homeWotdPool = out;
+    return out;
+}
+
+function renderHomeWordOfDay(shuffle) {
+    const pool = getHomeWotdPool();
+    if (!pool.length) return;
+    if (shuffle) {
+        let next = homeWotdIndex;
+        while (pool.length > 1 && next === homeWotdIndex) next = Math.floor(Math.random() * pool.length);
+        homeWotdIndex = next;
+    } else {
+        const d = new Date();
+        const dayNum = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
+        homeWotdIndex = dayNum % pool.length;
+    }
+    const w = pool[homeWotdIndex];
+    const apply = () => {
+        const wordEl = document.getElementById('home-wotd-word');
+        const typeEl = document.getElementById('home-wotd-type');
+        const defEl = document.getElementById('home-wotd-def');
+        const showEl = document.getElementById('home-wotd-show');
+        const cleanWord = String(w.word).replace(/\s*\(.*?\)\s*$/, '');
+        if (wordEl) wordEl.textContent = cleanWord;
+        if (typeEl) typeEl.textContent = w.type || '';
+        if (defEl) defEl.textContent = w.def.replace(/\.?\s*$/, '.');
+        if (showEl) showEl.textContent = w.show ? `Clip from ${w.show}` : '';
+    };
+    const hero = document.querySelector('.home-hero');
+    if (shuffle && hero) {
+        hero.classList.add('is-swapping');
+        setTimeout(() => { apply(); hero.classList.remove('is-swapping'); }, 180);
+    } else {
+        apply();
+    }
+    homeWotdRendered = true;
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    renderHomeWordOfDay(false);
+    const btn = document.getElementById('home-wotd-shuffle');
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); renderHomeWordOfDay(true); });
+});
 
 // Show the empty search dashboard screen
 function showSearchDashboard() {
