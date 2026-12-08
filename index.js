@@ -4263,7 +4263,9 @@ function updateHomeStats() {
     if (pctEl) pctEl.textContent = totalWords > 0 ? `${pct}% learned` : 'Import clips to begin';
     if (fillEl) fillEl.style.width = pct + '%';
 
-    if (!homeWotdRendered) renderHomeWordOfDay(false);
+    // Re-pick when clips were imported and today's word has none yet.
+    if (!homeWotdRendered || (appData.length && findWotdClipIndex() < 0)) renderHomeWordOfDay(false);
+    else updateWotdPlayButton();
 }
 
 // --- Home: word of the day --------------------------------------------------
@@ -4314,17 +4316,60 @@ window.addEventListener('resize', () => {
     if (el) fitHomeWord(el);
 });
 
+function wotdKey(word) {
+    return String(word || '').replace(/\s*\(.*?\)\s*$/, '').trim().toLowerCase();
+}
+
+// Index of the current word-of-the-day's clip in the main feed, or -1.
+function findWotdClipIndex() {
+    const pool = getHomeWotdPool();
+    const w = pool[homeWotdIndex];
+    if (!w) return -1;
+    const key = wotdKey(w.word);
+    return appData.findIndex(e => e && wotdKey(e.word) === key);
+}
+
+function updateWotdPlayButton() {
+    const btn = document.getElementById('home-wotd-play');
+    if (!btn) return;
+    const idx = findWotdClipIndex();
+    btn.disabled = idx < 0;
+    btn.title = idx < 0 ? 'Import this clip to play it' : 'Play this clip';
+}
+
+function playWordOfDayClip() {
+    const idx = findWotdClipIndex();
+    if (idx < 0) return;
+    activeFeedMode = 'all';
+    renderReelsFeed();
+    hasResumedReelsThisSession = true;
+    reelPauseStates[idx] = false;
+    selectReelFromDashboard(idx);
+}
+
+// Pool for "word of the day": once clips are imported, only pick words you
+// actually have a clip for, so the play button always works.
+function getWotdCandidates() {
+    const pool = getHomeWotdPool();
+    if (!appData.length) return pool.map((_, i) => i);
+    const have = new Set(appData.map(e => wotdKey(e && e.word)));
+    const idxs = [];
+    pool.forEach((w, i) => { if (have.has(wotdKey(w.word))) idxs.push(i); });
+    return idxs.length ? idxs : pool.map((_, i) => i);
+}
+
 function renderHomeWordOfDay(shuffle) {
     const pool = getHomeWotdPool();
     if (!pool.length) return;
+    const cands = getWotdCandidates();
     if (shuffle) {
         let next = homeWotdIndex;
-        while (pool.length > 1 && next === homeWotdIndex) next = Math.floor(Math.random() * pool.length);
+        while (cands.length > 1 && next === homeWotdIndex) next = cands[Math.floor(Math.random() * cands.length)];
         homeWotdIndex = next;
     } else {
         const d = new Date();
         const dayNum = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000);
-        homeWotdIndex = dayNum % pool.length;
+        homeWotdIndex = cands[dayNum % cands.length];
     }
     const w = pool[homeWotdIndex];
     const apply = () => {
@@ -4337,6 +4382,7 @@ function renderHomeWordOfDay(shuffle) {
         if (typeEl) typeEl.textContent = w.type || '';
         if (defEl) defEl.textContent = w.def.replace(/\.?\s*$/, '.');
         if (showEl) showEl.textContent = w.show ? `Clip from ${w.show}` : '';
+        updateWotdPlayButton();
     };
     const hero = document.querySelector('.home-hero');
     if (shuffle && hero) {
@@ -4352,6 +4398,8 @@ document.addEventListener('DOMContentLoaded', () => {
     renderHomeWordOfDay(false);
     const btn = document.getElementById('home-wotd-shuffle');
     if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); renderHomeWordOfDay(true); });
+    const playBtn = document.getElementById('home-wotd-play');
+    if (playBtn) playBtn.addEventListener('click', (e) => { e.stopPropagation(); playWordOfDayClip(); });
 });
 
 // Show the empty search dashboard screen

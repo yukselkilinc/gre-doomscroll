@@ -1085,11 +1085,33 @@ body.comments-open #comments-mute-btn {
   overflow: hidden;
   color: rgba(244, 247, 246, 0.82);
 }
+.home-word-foot {
+  margin-top: 14px;
+  height: 52px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
 .home-word-show {
-  margin-top: 12px; font-size: 12px; line-height: 1.4; height: 1.4em;
-  color: var(--home-faint);
+  margin: 0;
+  min-width: 0;
+  font-size: 15px; font-weight: 600; line-height: 1.35;
+  color: var(--home-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.home-wotd-play {
+  position: relative; z-index: 1;
+  flex: none;
+  width: 52px; height: 52px; border-radius: 50%;
+  display: grid; place-items: center;
+  border: 0;
+  color: #04110f;
+  background: linear-gradient(135deg, #99f6e4, #2dd4bf);
+  box-shadow: 0 8px 22px -8px rgba(45, 212, 191, 0.7);
+  transition: transform 0.15s ease, opacity 0.2s ease, filter 0.2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.home-wotd-play svg { width: 22px; height: 22px; margin-left: 3px; }
+.home-wotd-play:active { transform: scale(0.92); }
+.home-wotd-play:disabled { opacity: 0.25; filter: grayscale(1); box-shadow: none; cursor: default; }
 .home-hero.is-swapping .home-word,
 .home-hero.is-swapping .home-word-def { opacity: 0; transform: translateY(6px); }
 
