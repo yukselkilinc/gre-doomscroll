@@ -17,35 +17,6 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,400;0,600;0,700;1,400;1,600&family=Lora:ital,wght@0,600;0,800;1,600;1,800&family=Playfair+Display:ital,wght@0,700;0,900;1,700;1,900&display=swap" rel="stylesheet">
 
-  <!-- Tailwind CSS via CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            primary: {
-              50: '#f0fdfa',
-              100: '#ccfbf1',
-              200: '#99f6e4',
-              300: '#5eead4',
-              400: '#2dd4bf',
-              500: '#14b8a6',
-              600: '#0d9488',
-              700: '#0f766e',
-              800: '#115e59',
-              900: '#134e4a',
-            }
-          },
-          fontFamily: {
-            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
-            serif: ['Lora', 'Georgia', 'serif'],
-          }
-        }
-      }
-    }
-  </script>
   
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -54,6 +25,8 @@
   
   <!-- Stylesheet -->
   <link rel="stylesheet" href="index.css">
+  <!-- Precompiled Tailwind (was the runtime CDN, which recompiled styles in the browser on every DOM change). Rebuild with tailwind.config.js if you add new utility classes. -->
+  <link rel="stylesheet" href="tailwind.css">
 </head>
 <body class="bg-black text-white antialiased overflow-hidden select-none w-screen h-screen">
 

@@ -654,6 +654,7 @@ function acquirePooledVideo() {
     if (!video) {
         video = createPooledVideoElement();
         videoPool.push(video);
+        connectVideoToAudioGraph(video);
     }
     return video;
 }
@@ -1220,6 +1221,7 @@ function startReelPlayback(video, index) {
     if (video.playbackRate !== wantRate) setPlaybackRate(video, wantRate);
     video.muted = isAppMuted;
     video.volume = 1.0;
+    resumeReelAudio();
     if (!video.paused) return;
     const p = video.play();
     if (p && p.catch) {
@@ -1243,10 +1245,47 @@ function startReelPlayback(video, index) {
 // IntersectionObserver callback), which is how reels start instantly with
 // audio after a swipe instead of starting muted and unmuting late.
 let videoPoolBlessed = false;
+
+// --- Always-open audio output ------------------------------------------------
+// On iOS, a <video>'s own audio output is torn down on pause() and re-opened on
+// play(); re-opening takes ~0.5-1s, during which the clip plays silently (the
+// "pause/unpause mutes the audio for a sec" bug). Native apps keep one audio
+// session alive for the whole session. The web equivalent: route every pooled
+// video through a single AudioContext that stays running, so pause/play only
+// starts/stops the samples flowing into an output that's already open.
+let reelAudioCtx = null;
+function setupReelAudioGraph() {
+    if (reelAudioCtx) return;
+    try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        // Web Audio on iOS obeys the silent switch by default; media playback
+        // shouldn't, so ask for the "playback" session (Safari 16.4+).
+        try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+        reelAudioCtx = new Ctx({ latencyHint: 'interactive' });
+        videoPool.forEach(connectVideoToAudioGraph);
+        reelAudioCtx.resume().catch(() => {});
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') resumeReelAudio();
+        });
+    } catch (e) { reelAudioCtx = null; }
+}
+function connectVideoToAudioGraph(video) {
+    if (!reelAudioCtx || !video || video._audioNode) return;
+    try {
+        video._audioNode = reelAudioCtx.createMediaElementSource(video);
+        video._audioNode.connect(reelAudioCtx.destination);
+    } catch (e) {}
+}
+function resumeReelAudio() {
+    if (reelAudioCtx && reelAudioCtx.state !== 'running') reelAudioCtx.resume().catch(() => {});
+}
+
 function blessVideoPool() {
-    if (videoPoolBlessed) return;
+    if (videoPoolBlessed) { resumeReelAudio(); return; }
     videoPoolBlessed = true;
     while (videoPool.length < VIDEO_POOL_SIZE) videoPool.push(createPooledVideoElement());
+    setupReelAudioGraph();
     videoPool.forEach(v => {
         // The active reel is handled by the tap's own play/pause toggle, which
         // blesses it too - touching it here would race that toggle.
@@ -3471,13 +3510,13 @@ function loadAllThumbnailsFromDB() {
     });
 }
 
-// Synchronously prime from localStorage on script parse for fast initial render
-try {
-    const cachedObj = JSON.parse(localStorage.getItem('gre_thumb_snapshots') || '{}');
-    Object.keys(cachedObj).forEach(k => {
-        if (k && cachedObj[k]) thumbnailCanvasCache[k.toLowerCase()] = cachedObj[k];
-    });
-} catch(e) {}
+// Thumbnails used to also be mirrored into localStorage as ONE big JSON blob,
+// re-stringified and written synchronously after every single thumbnail. With
+// a few dozen clips that's megabytes of main-thread work per save, which froze
+// the whole app (word/definition not rendering, clips starting late) for
+// seconds at a time. IndexedDB (below) already persists them, so the mirror
+// is dropped and any old blob is cleared.
+try { localStorage.removeItem('gre_thumb_snapshots'); } catch(e) {}
 
 // Asynchronously load all IndexedDB persistent snapshots on startup
 loadAllThumbnailsFromDB();
@@ -3519,10 +3558,6 @@ function saveThumbnailToStorage(word, dataUrl) {
         } catch(e) {}
     });
 
-    // Also attempt localStorage write as secondary cache
-    try {
-        localStorage.setItem('gre_thumb_snapshots', JSON.stringify(thumbnailCanvasCache));
-    } catch(e) {}
 
     // Immediately replace any active video tag in the grid DOM for this word
     try {
@@ -3698,6 +3733,10 @@ function generateThumbnailsForEntries(entries) {
         const CONCURRENCY = isMobileDevice ? 2 : 5;
 
         for (let i = 0; i < missing.length; i += CONCURRENCY) {
+            // Phones have only a few hardware video decoders. Don't decode
+            // thumbnails in the background while the user is watching reels -
+            // that's what competes with (and delays) the clip on screen.
+            while (currentTab === 'reels') await new Promise(r => setTimeout(r, 500));
             const chunk = missing.slice(i, i + CONCURRENCY);
             await Promise.all(chunk.map(entry => {
                 const cleanWord = String(entry.word || '').trim().toLowerCase();

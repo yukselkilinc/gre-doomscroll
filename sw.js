@@ -1,12 +1,13 @@
 // Bump CACHE_VERSION on every deploy. The old worker was cache-first under a
 // fixed name, so phones kept running stale index.js/index.css forever.
-const CACHE_VERSION = 'v3-2026-12-08';
+const CACHE_VERSION = 'v4-2026-12-08';
 const CACHE_NAME = `gre-doomscroll-${CACHE_VERSION}`;
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
   './index.js',
   './index.css',
+  './tailwind.css',
   './database.js',
   './manifest.json',
   './icon.svg'
