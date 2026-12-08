@@ -36,7 +36,7 @@ let commentsCardIndex = -1;
 // Debounce handle used to "settle" fast/flicked scrolling before we commit to
 // switching the active video (see setupScrollListener below).
 let scrollSettleTimer = null;
-const SCROLL_SETTLE_DELAY = 50; // ms (neighbours are pre-decoded, so this can be short)
+const SCROLL_SETTLE_DELAY = 0; // ms - neighbours are pre-decoded and start muted, so switch immediately
 
 // O(1) lookup for a reel-card element by index (replaces document.querySelectorAll('.reel-card')[idx])
 function getCardEl(idx) {
@@ -576,6 +576,7 @@ function createPooledVideoElement() {
     video.loop = true;
     video.playsInline = true;
     video.setAttribute('webkit-playsinline', '');
+    installLogicalMute(video);
     video.muted = true;
     video.preservesPitch = true;
     video.webkitPreservesPitch = true;
@@ -654,7 +655,6 @@ function acquirePooledVideo() {
     if (!video) {
         video = createPooledVideoElement();
         videoPool.push(video);
-        connectVideoToAudioGraph(video);
     }
     return video;
 }
@@ -1246,46 +1246,212 @@ function startReelPlayback(video, index) {
 // audio after a swipe instead of starting muted and unmuting late.
 let videoPoolBlessed = false;
 
-// --- Always-open audio output ------------------------------------------------
-// On iOS, a <video>'s own audio output is torn down on pause() and re-opened on
-// play(); re-opening takes ~0.5-1s, during which the clip plays silently (the
-// "pause/unpause mutes the audio for a sec" bug). Native apps keep one audio
-// session alive for the whole session. The web equivalent: route every pooled
-// video through a single AudioContext that stays running, so pause/play only
-// starts/stops the samples flowing into an output that's already open.
-let reelAudioCtx = null;
-function setupReelAudioGraph() {
-    if (reelAudioCtx) return;
+// --- Reel soundtrack engine ---------------------------------------------------
+// Why: on iOS, a <video>'s own audio output shuts down on pause() and takes
+// ~0.5-1s to come back on play(), so quick pause/resume = silence. Routing the
+// element through Web Audio (createMediaElementSource) is worse on iOS: the
+// tap re-buffers after every pause, making the picture skip and audio drop.
+//
+// What native apps effectively do, rebuilt for the web: the <video> plays
+// MUTED (muted video never touches the audio session, so it also starts
+// faster), and the clip's soundtrack is decoded once into an AudioBuffer and
+// played through one AudioContext that stays open for the whole session.
+// Pause = stop the buffer; resume = restart it at exactly video.currentTime.
+// That's sample-accurate and instant, no matter how fast you spam it.
+//
+// Every pooled video's `muted` property is overridden (see
+// installLogicalMute): app code keeps reading/writing it as the user-facing
+// mute state, while the element is natively muted whenever this engine is
+// providing its sound. Falls back to the video's own audio while a soundtrack
+// is still decoding, if decoding fails, and at 2x (to keep pitch correction).
+const reelAudio = {
+    ctx: null,
+    gain: null,
+    buffers: new Map(),   // src -> AudioBuffer | 'pending' | 'none'
+    order: [],            // LRU of decoded srcs
+    node: null,
+    nodeVideo: null,
+    startCtxTime: 0,
+    startOffset: 0,
+};
+const REEL_AUDIO_MAX_BUFFERS = 6;
+const REEL_AUDIO_MAX_BYTES = 80 * 1024 * 1024;
+const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+
+function ensureReelAudioCtx() {
+    if (reelAudio.ctx) return reelAudio.ctx;
     try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        // Web Audio on iOS obeys the silent switch by default; media playback
-        // shouldn't, so ask for the "playback" session (Safari 16.4+).
+        if (!Ctx) return null;
+        // Web Audio obeys the iOS silent switch unless the page asks for a
+        // media-playback session (Safari 16.4+).
         try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
-        reelAudioCtx = new Ctx({ latencyHint: 'interactive' });
-        videoPool.forEach(connectVideoToAudioGraph);
-        reelAudioCtx.resume().catch(() => {});
+        const ctx = new Ctx({ latencyHint: 'interactive' });
+        const gain = ctx.createGain();
+        gain.connect(ctx.destination);
+        reelAudio.ctx = ctx;
+        reelAudio.gain = gain;
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') resumeReelAudio();
         });
-    } catch (e) { reelAudioCtx = null; }
+        if (ctx.onstatechange === null) {
+            ctx.onstatechange = () => { if (ctx.state === 'running') syncReelAudioToActive(); };
+        }
+    } catch (e) { reelAudio.ctx = null; }
+    return reelAudio.ctx;
 }
-function connectVideoToAudioGraph(video) {
-    if (!reelAudioCtx || !video || video._audioNode) return;
-    try {
-        video._audioNode = reelAudioCtx.createMediaElementSource(video);
-        video._audioNode.connect(reelAudioCtx.destination);
-    } catch (e) {}
-}
+
 function resumeReelAudio() {
-    if (reelAudioCtx && reelAudioCtx.state !== 'running') reelAudioCtx.resume().catch(() => {});
+    const ctx = reelAudio.ctx;
+    if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
+}
+
+function getReelBuffer(src) {
+    const b = src ? reelAudio.buffers.get(src) : null;
+    return (b && typeof b === 'object') ? b : null;
+}
+
+// Decode a clip's soundtrack ahead of time (active reel + neighbours).
+function prefetchReelAudio(src) {
+    if (!src || reelAudio.buffers.has(src)) return;
+    const ctx = ensureReelAudioCtx();
+    if (!ctx) return;
+    reelAudio.buffers.set(src, 'pending');
+    fetch(src)
+        .then(r => {
+            const len = parseInt(r.headers.get('content-length') || '0', 10);
+            if (len && len > REEL_AUDIO_MAX_BYTES) throw new Error('too big');
+            return r.arrayBuffer();
+        })
+        .then(ab => new Promise((res, rej) => {
+            // Callback form for older Safari; promise form elsewhere.
+            const p = ctx.decodeAudioData(ab, res, rej);
+            if (p && p.then) p.then(res, rej);
+        }))
+        .then(buf => {
+            if (!buf || !buf.duration) throw new Error('empty');
+            reelAudio.buffers.set(src, buf);
+            reelAudio.order.push(src);
+            while (reelAudio.order.length > REEL_AUDIO_MAX_BUFFERS) {
+                const old = reelAudio.order.shift();
+                if (reelAudio.nodeVideo && reelAudio.nodeVideo.src === old) { reelAudio.order.push(old); break; }
+                reelAudio.buffers.delete(old);
+            }
+            // If this clip is already on screen, hand its sound over to us now.
+            videoPool.forEach(v => { if (v.src === src) applyNativeMute(v); });
+            syncReelAudioToActive();
+        })
+        .catch(() => { reelAudio.buffers.set(src, 'none'); });
+}
+
+// True when the engine (not the element) should be the one making sound.
+function engineOwnsAudio(video) {
+    return !!(reelAudio.ctx && video && video.src && getReelBuffer(video.src) && video.playbackRate === 1);
+}
+
+function applyNativeMute(video) {
+    const want = !!video._wantMuted;
+    nativeMutedDesc.set.call(video, want || engineOwnsAudio(video));
+    if (video === reelAudio.nodeVideo && reelAudio.gain) {
+        reelAudio.gain.gain.value = want ? 0 : 1;
+    }
+}
+
+function installLogicalMute(video) {
+    video._wantMuted = true;
+    Object.defineProperty(video, 'muted', {
+        configurable: true,
+        get() { return !!video._wantMuted; },
+        set(v) {
+            video._wantMuted = !!v;
+            applyNativeMute(video);
+            if (!v && video === getActiveReelVideo()) syncReelAudio(video);
+        }
+    });
+    nativeMutedDesc.set.call(video, true);
+
+    const stopIfMine = () => { if (reelAudio.nodeVideo === video) stopReelAudio(); };
+    video.addEventListener('playing', () => syncReelAudio(video));
+    video.addEventListener('pause', stopIfMine);
+    video.addEventListener('waiting', stopIfMine);
+    video.addEventListener('seeking', stopIfMine);
+    video.addEventListener('emptied', stopIfMine);
+    video.addEventListener('seeked', () => { if (!video.paused) syncReelAudio(video); });
+    video.addEventListener('ratechange', () => {
+        applyNativeMute(video);
+        if (engineOwnsAudio(video) && !video.paused) syncReelAudio(video); else stopIfMine();
+    });
+    // Drift / loop guard: if the soundtrack and picture disagree by more than
+    // ~120ms (e.g. the video stalled briefly or looped), re-align.
+    video.addEventListener('timeupdate', () => {
+        if (reelAudio.nodeVideo !== video || !reelAudio.node || video.paused) return;
+        const buf = reelAudio.node.buffer;
+        const audioPos = (reelAudio.startOffset + (reelAudio.ctx.currentTime - reelAudio.startCtxTime)) % buf.duration;
+        const diff = Math.abs(audioPos - video.currentTime);
+        if (diff > 0.12 && diff < buf.duration - 0.12) syncReelAudio(video);
+    });
+}
+
+function getActiveReelVideo() {
+    const v = (typeof cardVideoMap !== 'undefined') ? cardVideoMap.get(currentIndex) : null;
+    return (v && pooledVideoAssignedIndex(v) === currentIndex) ? v : null;
+}
+
+function stopReelAudio() {
+    if (reelAudio.node) {
+        try { reelAudio.node.onended = null; reelAudio.node.stop(); } catch (e) {}
+        try { reelAudio.node.disconnect(); } catch (e) {}
+    }
+    reelAudio.node = null;
+    reelAudio.nodeVideo = null;
+}
+
+// (Re)start the soundtrack for `video` at its exact current position.
+function syncReelAudio(video) {
+    if (!video || video !== getActiveReelVideo() || video.paused || !engineOwnsAudio(video)) {
+        if (reelAudio.nodeVideo === video) stopReelAudio();
+        return;
+    }
+    const ctx = reelAudio.ctx;
+    if (ctx.state !== 'running') { resumeReelAudio(); return; } // onstatechange re-syncs
+    stopReelAudio();
+    const buf = getReelBuffer(video.src);
+    const node = ctx.createBufferSource();
+    node.buffer = buf;
+    node.loop = !!video.loop;
+    node.connect(reelAudio.gain);
+    // Sound leaves the speaker `outputLatency` after we schedule it, so start
+    // that far ahead in the track to land exactly on the visible frame.
+    const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
+    const offset = Math.max(0, Math.min(buf.duration - 0.01, video.currentTime + latency));
+    node.start(0, offset);
+    reelAudio.node = node;
+    reelAudio.nodeVideo = video;
+    reelAudio.startCtxTime = ctx.currentTime + latency;
+    reelAudio.startOffset = offset - latency;
+    reelAudio.gain.gain.value = video._wantMuted ? 0 : 1;
+}
+
+function syncReelAudioToActive() {
+    const v = getActiveReelVideo();
+    if (v) { applyNativeMute(v); syncReelAudio(v); }
+    else stopReelAudio();
 }
 
 function blessVideoPool() {
-    if (videoPoolBlessed) { resumeReelAudio(); return; }
+    const ctx = ensureReelAudioCtx();
+    if (ctx) {
+        // Unlocking Web Audio on iOS needs a sound started inside a gesture.
+        try {
+            const b = ctx.createBuffer(1, 1, 22050);
+            const n = ctx.createBufferSource();
+            n.buffer = b; n.connect(ctx.destination); n.start(0);
+        } catch (e) {}
+        resumeReelAudio();
+    }
+    if (videoPoolBlessed) return;
     videoPoolBlessed = true;
     while (videoPool.length < VIDEO_POOL_SIZE) videoPool.push(createPooledVideoElement());
-    setupReelAudioGraph();
     videoPool.forEach(v => {
         // The active reel is handled by the tap's own play/pause toggle, which
         // blesses it too - touching it here would race that toggle.
@@ -1387,6 +1553,7 @@ function playActiveVideo(index) {
             video.src = dataSrc;
             video.load();
         }
+        if (video.src) { prefetchReelAudio(video.src); applyNativeMute(video); }
 
         if (idx === index) {
             // ACTIVE REEL
