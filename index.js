@@ -1282,31 +1282,47 @@ const reelAudio = {
 const REEL_AUDIO_MAX_BUFFERS = 8;
 // Diagnostics hook (no-op unless the page was opened with ?debug=1).
 function adbg(msg) { try { if (window.__dbg) window.__dbg('AUD', msg); } catch (e) {} }
+const _adbgSeen = {};
+// Log a repeating message at most once per 2s (the log is a small ring buffer).
+function adbgOnce(key, msg) {
+    const now = performance.now();
+    if (_adbgSeen[key] && now - _adbgSeen[key].t < 2000 && _adbgSeen[key].m === msg) return;
+    _adbgSeen[key] = { t: now, m: msg };
+    adbg(msg);
+}
 const srcTail = u => String(u || '').split('/').pop().slice(-28);
 const REEL_AUDIO_MAX_BYTES = 80 * 1024 * 1024;
 const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
 
 function ensureReelAudioCtx() {
     if (reelAudio.ctx) return reelAudio.ctx;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) { adbgOnce('ctx', 'no AudioContext in this browser'); return null; }
+    // Web Audio obeys the iOS silent switch unless the page asks for a
+    // media-playback session (Safari 16.4+).
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; }
+    catch (e) { adbgOnce('ctx', 'audioSession failed: ' + e); }
+    let ctx = null;
+    try { ctx = new Ctx({ latencyHint: 'interactive' }); }
+    catch (e) {
+        adbgOnce('ctx', 'AudioContext(opts) threw: ' + e);
+        try { ctx = new Ctx(); } catch (e2) { adbgOnce('ctx2', 'AudioContext() threw: ' + e2); return null; }
+    }
+    // Each remaining step is independent: a failure must never throw the
+    // context away (an earlier version did, silently disabling the engine).
+    let gain = null;
+    try { gain = ctx.createGain(); gain.connect(ctx.destination); }
+    catch (e) { adbgOnce('gain', 'gain setup threw: ' + e); }
+    reelAudio.ctx = ctx;
+    reelAudio.gain = gain;
+    adbg('AudioContext created, state=' + ctx.state + ' rate=' + ctx.sampleRate);
     try {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return null;
-        // Web Audio obeys the iOS silent switch unless the page asks for a
-        // media-playback session (Safari 16.4+).
-        try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
-        const ctx = new Ctx({ latencyHint: 'interactive' });
-        const gain = ctx.createGain();
-        gain.connect(ctx.destination);
-        reelAudio.ctx = ctx;
-        reelAudio.gain = gain;
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') resumeReelAudio();
         });
-        if (ctx.onstatechange === null) {
-            ctx.onstatechange = () => { if (ctx.state === 'running') syncReelAudioToActive(); };
-        }
-    } catch (e) { reelAudio.ctx = null; }
-    return reelAudio.ctx;
+        ctx.onstatechange = () => { adbg('ctx state -> ' + ctx.state); if (ctx.state === 'running') syncReelAudioToActive(); };
+    } catch (e) { adbgOnce('evt', 'ctx listeners threw: ' + e); }
+    return ctx;
 }
 
 function resumeReelAudio() {
@@ -1427,7 +1443,7 @@ function stopReelAudio() {
 function syncReelAudio(video) {
     if (!video || video !== getActiveReelVideo() || video.paused || !engineOwnsAudio(video)) {
         if (video && video === getActiveReelVideo() && !video.paused) {
-            adbg('sync SKIPPED (engine not owning): ctx=' + (reelAudio.ctx ? reelAudio.ctx.state : 'none') + ' buf=' + (typeof reelAudio.buffers.get(video.src) === 'object' ? 'ready' : reelAudio.buffers.get(video.src) || 'missing') + ' rate=' + video.playbackRate);
+            adbgOnce('skip', 'sync SKIPPED (engine not owning): ctx=' + (reelAudio.ctx ? reelAudio.ctx.state : 'none') + ' buf=' + (typeof reelAudio.buffers.get(video.src) === 'object' ? 'ready' : reelAudio.buffers.get(video.src) || 'missing') + ' rate=' + video.playbackRate);
         }
         if (reelAudio.nodeVideo === video) stopReelAudio();
         return;
@@ -1439,7 +1455,7 @@ function syncReelAudio(video) {
     const node = ctx.createBufferSource();
     node.buffer = buf;
     node.loop = !!video.loop;
-    node.connect(reelAudio.gain);
+    node.connect(reelAudio.gain || ctx.destination);
     // Sound leaves the speaker `outputLatency` after we schedule it, so start
     // that far ahead in the track to land exactly on the visible frame.
     const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
@@ -1450,7 +1466,7 @@ function syncReelAudio(video) {
     reelAudio.nodeVideo = video;
     reelAudio.startCtxTime = ctx.currentTime + latency;
     reelAudio.startOffset = offset - latency;
-    reelAudio.gain.gain.value = video._wantMuted ? 0 : 1;
+    if (reelAudio.gain) reelAudio.gain.gain.value = video._wantMuted ? 0 : 1;
 }
 
 function syncReelAudioToActive() {

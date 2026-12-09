@@ -8,7 +8,7 @@
   const stamp = () => ((performance.now() - t0) | 0);
   function add(kind, msg) {
     log.push(stamp() + 'ms ' + kind + ' ' + msg);
-    if (log.length > 500) log.shift();
+    if (log.length > 1500) log.shift();
   }
   window.__dbg = add;
   const idxOf = v => (v && v.dataset && v.dataset.assignedIndex) || '?';
@@ -17,6 +17,9 @@
     const lines = (new Error().stack || '').split('\n').slice(3, 6);
     return lines.map(l => (l.match(/at (\S+)/) || l.match(/^(\S+)@/) || [, '?'])[1]).join('<');
   }
+
+  window.addEventListener('error', e => add('ERR', (e.message || '') + ' @' + (e.filename || '').split('/').pop() + ':' + e.lineno));
+  window.addEventListener('unhandledrejection', e => add('ERR', 'rejection: ' + (e.reason && (e.reason.message || e.reason))));
 
   // ---- command tracing ----
   const MP = HTMLMediaElement.prototype;
