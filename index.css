@@ -1102,16 +1102,18 @@ body.comments-open #comments-mute-btn {
   flex: none;
   width: 52px; height: 52px; border-radius: 50%;
   display: grid; place-items: center;
-  border: 0;
-  color: #04110f;
-  background: linear-gradient(135deg, #99f6e4, #2dd4bf);
-  box-shadow: 0 8px 22px -8px rgba(45, 212, 191, 0.7);
-  transition: transform 0.15s ease, opacity 0.2s ease, filter 0.2s ease;
+  padding: 0;
+  color: #fff;
+  background: transparent;
+  border: 2px solid #fff;
+  transition: transform 0.15s ease, opacity 0.2s ease, background 0.15s ease;
   -webkit-tap-highlight-color: transparent;
 }
-.home-wotd-play svg { width: 22px; height: 22px; margin-left: 3px; }
+/* The glyph's centroid sits at the viewBox centre, so no nudge is needed. */
+.home-wotd-play svg { width: 22px; height: 22px; display: block; }
+.home-wotd-play:hover { background: rgba(255, 255, 255, 0.08); }
 .home-wotd-play:active { transform: scale(0.92); }
-.home-wotd-play:disabled { opacity: 0.25; filter: grayscale(1); box-shadow: none; cursor: default; }
+.home-wotd-play:disabled { opacity: 0.3; cursor: default; background: transparent; }
 .home-hero.is-swapping .home-word,
 .home-hero.is-swapping .home-word-def { opacity: 0; transform: translateY(6px); }
 
