@@ -4316,27 +4316,34 @@ window.addEventListener('resize', () => {
     if (el) fitHomeWord(el);
 });
 
-// Haptic tap. Android/Chrome: navigator.vibrate. iOS Safari has no vibrate API,
-// but toggling a native <input type=checkbox switch> (iOS 17.4+) fires the
-// system haptic - it only works when triggered inside a user gesture, so call
-// this directly from a tap handler.
-let _hapticLabel = null;
+// Haptics, same approach as gre-vocab: Android uses navigator.vibrate; iOS has
+// no vibrate API, so an invisible native <input type=checkbox switch> is laid
+// over the button. The user's REAL touch lands on that switch and toggles it,
+// which fires the system haptic (a script-triggered click doesn't).
 function hapticTick() {
-    try { if (navigator.vibrate && navigator.vibrate(12)) return; } catch (e) {}
-    try {
-        if (!_hapticLabel) {
-            const label = document.createElement('label');
-            label.setAttribute('aria-hidden', 'true');
-            label.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
-            const input = document.createElement('input');
-            input.type = 'checkbox';
-            input.setAttribute('switch', '');
-            label.appendChild(input);
-            document.body.appendChild(label);
-            _hapticLabel = label;
-        }
-        _hapticLabel.click();
-    } catch (e) {}
+    try { if (navigator.vibrate) navigator.vibrate(10); } catch (e) {}
+}
+function initHapticOverlays() {
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!isIOS) return;
+    document.querySelectorAll('[data-haptic]').forEach(el => {
+        if (el.querySelector('[data-haptic-trigger]')) return;
+        const sw = document.createElement('input');
+        sw.type = 'checkbox';
+        sw.setAttribute('switch', '');
+        sw.setAttribute('data-haptic-trigger', '');
+        sw.setAttribute('aria-hidden', 'true');
+        sw.tabIndex = -1;
+        Object.assign(sw.style, {
+            position: 'absolute', inset: '0', width: '100%', height: '100%',
+            margin: '0', opacity: '0', clipPath: 'inset(0 round 999px)',
+            touchAction: 'manipulation', zIndex: '9999'
+        });
+        sw.style.setProperty('-webkit-tap-highlight-color', 'transparent');
+        if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+        el.appendChild(sw);
+    });
 }
 
 function wotdKey(word) {
@@ -4419,6 +4426,7 @@ function renderHomeWordOfDay(shuffle) {
 
 document.addEventListener('DOMContentLoaded', () => {
     renderHomeWordOfDay(false);
+    initHapticOverlays();
     const btn = document.getElementById('home-wotd-shuffle');
     if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); hapticTick(); renderHomeWordOfDay(true); });
     const playBtn = document.getElementById('home-wotd-play');
