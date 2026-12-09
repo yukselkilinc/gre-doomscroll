@@ -1280,6 +1280,9 @@ const reelAudio = {
     startOffset: 0,
 };
 const REEL_AUDIO_MAX_BUFFERS = 8;
+// Diagnostics hook (no-op unless the page was opened with ?debug=1).
+function adbg(msg) { try { if (window.__dbg) window.__dbg('AUD', msg); } catch (e) {} }
+const srcTail = u => String(u || '').split('/').pop().slice(-28);
 const REEL_AUDIO_MAX_BYTES = 80 * 1024 * 1024;
 const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
 
@@ -1324,12 +1327,15 @@ function prefetchReelAudio(src) {
     const ctx = ensureReelAudioCtx();
     if (!ctx) return;
     reelAudio.buffers.set(src, 'pending');
+    const tStart = performance.now();
+    adbg('prefetch ' + srcTail(src) + ' ctx=' + ctx.state);
     fetch(src)
         .then(r => {
             const len = parseInt(r.headers.get('content-length') || '0', 10);
-            if (len && len > REEL_AUDIO_MAX_BYTES) throw new Error('too big');
+            if (len && len > REEL_AUDIO_MAX_BYTES) throw new Error('too big ' + Math.round(len / 1048576) + 'MB');
             return r.arrayBuffer();
         })
+        .then(ab => { adbg('fetched ' + srcTail(src) + ' ' + (ab.byteLength / 1048576).toFixed(1) + 'MB'); return ab; })
         .then(ab => new Promise((res, rej) => {
             // Callback form for older Safari; promise form elsewhere.
             const p = ctx.decodeAudioData(ab, res, rej);
@@ -1337,6 +1343,7 @@ function prefetchReelAudio(src) {
         }))
         .then(buf => {
             if (!buf || !buf.duration) throw new Error('empty');
+            adbg('DECODED ' + srcTail(src) + ' ' + buf.duration.toFixed(1) + 's ch=' + buf.numberOfChannels + ' in ' + ((performance.now() - tStart) | 0) + 'ms');
             reelAudio.buffers.set(src, buf);
             reelAudio.order.push(src);
             while (reelAudio.order.length > REEL_AUDIO_MAX_BUFFERS) {
@@ -1348,7 +1355,10 @@ function prefetchReelAudio(src) {
             videoPool.forEach(v => { if (v.src === src) applyNativeMute(v); });
             syncReelAudioToActive();
         })
-        .catch(() => { reelAudio.buffers.set(src, 'none'); });
+        .catch(err => {
+            adbg('DECODE FAILED ' + srcTail(src) + ' : ' + (err && (err.name || '') + ' ' + (err.message || err)));
+            reelAudio.buffers.set(src, 'none');
+        });
 }
 
 // True when the engine (not the element) should be the one making sound.
@@ -1416,11 +1426,14 @@ function stopReelAudio() {
 // (Re)start the soundtrack for `video` at its exact current position.
 function syncReelAudio(video) {
     if (!video || video !== getActiveReelVideo() || video.paused || !engineOwnsAudio(video)) {
+        if (video && video === getActiveReelVideo() && !video.paused) {
+            adbg('sync SKIPPED (engine not owning): ctx=' + (reelAudio.ctx ? reelAudio.ctx.state : 'none') + ' buf=' + (typeof reelAudio.buffers.get(video.src) === 'object' ? 'ready' : reelAudio.buffers.get(video.src) || 'missing') + ' rate=' + video.playbackRate);
+        }
         if (reelAudio.nodeVideo === video) stopReelAudio();
         return;
     }
     const ctx = reelAudio.ctx;
-    if (ctx.state !== 'running') { resumeReelAudio(); return; } // onstatechange re-syncs
+    if (ctx.state !== 'running') { adbg('sync WAITING: ctx=' + ctx.state); resumeReelAudio(); return; } // onstatechange re-syncs
     stopReelAudio();
     const buf = getReelBuffer(video.src);
     const node = ctx.createBufferSource();
@@ -1432,6 +1445,7 @@ function syncReelAudio(video) {
     const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
     const offset = Math.max(0, Math.min(buf.duration - 0.01, video.currentTime + latency));
     node.start(0, offset);
+    adbg('sync START at ' + offset.toFixed(2) + 's (video ' + video.currentTime.toFixed(2) + ') nativeMuted=' + nativeMutedDesc.get.call(video));
     reelAudio.node = node;
     reelAudio.nodeVideo = video;
     reelAudio.startCtxTime = ctx.currentTime + latency;
