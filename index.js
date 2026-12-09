@@ -4316,6 +4316,29 @@ window.addEventListener('resize', () => {
     if (el) fitHomeWord(el);
 });
 
+// Haptic tap. Android/Chrome: navigator.vibrate. iOS Safari has no vibrate API,
+// but toggling a native <input type=checkbox switch> (iOS 17.4+) fires the
+// system haptic - it only works when triggered inside a user gesture, so call
+// this directly from a tap handler.
+let _hapticLabel = null;
+function hapticTick() {
+    try { if (navigator.vibrate && navigator.vibrate(12)) return; } catch (e) {}
+    try {
+        if (!_hapticLabel) {
+            const label = document.createElement('label');
+            label.setAttribute('aria-hidden', 'true');
+            label.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.setAttribute('switch', '');
+            label.appendChild(input);
+            document.body.appendChild(label);
+            _hapticLabel = label;
+        }
+        _hapticLabel.click();
+    } catch (e) {}
+}
+
 function wotdKey(word) {
     return String(word || '').replace(/\s*\(.*?\)\s*$/, '').trim().toLowerCase();
 }
@@ -4397,7 +4420,7 @@ function renderHomeWordOfDay(shuffle) {
 document.addEventListener('DOMContentLoaded', () => {
     renderHomeWordOfDay(false);
     const btn = document.getElementById('home-wotd-shuffle');
-    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); renderHomeWordOfDay(true); });
+    if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); hapticTick(); renderHomeWordOfDay(true); });
     const playBtn = document.getElementById('home-wotd-play');
     if (playBtn) playBtn.addEventListener('click', (e) => { e.stopPropagation(); playWordOfDayClip(); });
 });
