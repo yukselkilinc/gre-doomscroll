@@ -85,7 +85,10 @@
     setInterval(() => {
       const v = typeof getActiveReelVideo === 'function' ? getActiveReelVideo() : null;
       let src = 'none';
-      if (v && typeof reelAudio !== 'undefined') {
+      if (v && typeof elAudio !== 'undefined' && elAudio.on) {
+        const au = v._aud;
+        src = !au ? 'NO-ELEMENT' : au._failed ? 'FAILED(native)' : (reelAudio.nodeVideo === v && !au.paused) ? 'AUDIO-EL playing' : engineOwnsAudio(v) ? 'audio-el idle' : 'loading(native) rs=' + au.readyState;
+      } else if (v && typeof reelAudio !== 'undefined') {
         const buf = reelAudio.buffers.get(v.src);
         src = (reelAudio.nodeVideo === v && reelAudio.node) ? 'ENGINE' : (buf && typeof buf === 'object') ? 'engine-idle' : (buf === 'pending' ? 'decoding(native)' : buf === 'none' ? 'FAILED(native)' : 'native');
       }
@@ -93,7 +96,7 @@
         ? 'reel #' + idxOf(v) + (v.paused ? ' PAUSED' : ' playing') + '  t=' + v.currentTime.toFixed(2) + '\n' +
           'ready=' + v.readyState + ' net=' + v.networkState + ' rate=' + v.playbackRate + '\n' +
           v.videoWidth + 'x' + v.videoHeight + ' dur=' + (v.duration || 0).toFixed(1) + '\n' +
-          'audio: ' + src + ' ctx=' + (reelAudio.ctx ? reelAudio.ctx.state : '-') + '\n' +
+          'audio: ' + src + (reelAudio.ctx ? ' ctx=' + reelAudio.ctx.state : ' (no WebAudio)') + '\n' +
           'logicalMuted=' + v.muted + ' release->frame ' + hud.last
         : 'no active reel';
     }, 250);
