@@ -1330,13 +1330,25 @@ function createReelAudioEl(video) {
     a.addEventListener('canplay', hand);
     // When the sound actually starts (after any session start-up delay) the
     // picture has moved on - jump the sound to where the picture is NOW.
+    // ONE alignment per start. (Aligning on every 'playing' is a trap: a seek
+    // makes the element re-buffer, which fires 'playing' again, which seeks
+    // again - the sound then stutters in and out forever.)
     a.addEventListener('playing', () => {
         if (a._blessing) return;
         suppressMediaSessionSurface();
-        if (reelAudio.nodeVideo === video && !video.paused && Math.abs(a.currentTime - video.currentTime) > 0.08) {
-            try { a.currentTime = video.currentTime; } catch (e) {}
+        if (a._needAlign && reelAudio.nodeVideo === video && !video.paused) {
+            a._needAlign = false;
+            const d = video.currentTime - a.currentTime;
+            if (Math.abs(d) > 0.2) {
+                // Aim slightly ahead: the seek itself takes ~100ms to land.
+                try { a.currentTime = video.currentTime + 0.1; a._lastFix = performance.now(); } catch (e) {}
+            }
         }
     });
+    if (typeof window.__dbg === 'function') {
+        ['play', 'playing', 'pause', 'waiting', 'seeking', 'seeked', 'stalled', 'ended'].forEach(ev =>
+            a.addEventListener(ev, () => { if (!a._blessing) adbg('a:' + ev + ' #' + (video.dataset.assignedIndex || '?') + ' at=' + a.currentTime.toFixed(2) + ' vt=' + video.currentTime.toFixed(2) + ' rs=' + a.readyState); }));
+    }
     a.addEventListener('play', suppressMediaSessionSurface);
     return a;
 }
@@ -1386,11 +1398,14 @@ function syncElAudio(video) {
         return;
     }
     if (reelAudio.nodeVideo && reelAudio.nodeVideo !== video) stopReelAudio();
-    a.playbackRate = video.playbackRate;
-    a.muted = !!video._wantMuted;
-    if (Math.abs(a.currentTime - video.currentTime) > 0.12) { try { a.currentTime = video.currentTime; } catch (e) {} }
+    if (a.playbackRate !== video.playbackRate) a.playbackRate = video.playbackRate;
+    if (a.muted !== !!video._wantMuted) a.muted = !!video._wantMuted;
     reelAudio.nodeVideo = video;
     if (a.paused) {
+        // Position it before starting (cheap while paused); the 'playing'
+        // handler does the single fine alignment once sound is really flowing.
+        if (Math.abs(a.currentTime - video.currentTime) > 0.25) { try { a.currentTime = video.currentTime; } catch (e) {} }
+        a._needAlign = true;
         const pr = a.play();
         if (pr && pr.catch) pr.catch(err => {
             adbg('audio element play() rejected: ' + (err && err.name));
@@ -1533,9 +1548,17 @@ function installLogicalMute(video) {
             const a = video._aud;
             if (reelAudio.nodeVideo !== video || !a || video.paused) return;
             if (a.paused) { syncElAudio(video); return; }
+            // Rare, gentle correction: big drift only, never while the element
+            // is still seeking/buffering, and at most once every 3 seconds.
+            if (a.seeking || a.readyState < 3) return;
+            const now = performance.now();
+            if (a._lastFix && now - a._lastFix < 3000) return;
             const d = Math.abs(a.currentTime - video.currentTime);
             const dur = a.duration || 0;
-            if (d > 0.25 && (!dur || d < dur - 0.25)) { try { a.currentTime = video.currentTime; } catch (e) {} }
+            if (d > 0.45 && (!dur || d < dur - 0.45)) {
+                a._lastFix = now;
+                try { a.currentTime = video.currentTime + 0.1; } catch (e) {}
+            }
             return;
         }
         if (reelAudio.nodeVideo !== video || !reelAudio.node || video.paused) return;
