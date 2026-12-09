@@ -1206,6 +1206,7 @@ function togglePlayPauseSoft(index) {
     } else {
         reelPauseStates[index] = true;
         video.pause();
+        if (reelAudio.nodeVideo === video) stopReelAudio(); // don't wait for the async 'pause' event
     }
     updatePlayIconVisibility(index);
 }
@@ -1224,6 +1225,10 @@ function startReelPlayback(video, index) {
     resumeReelAudio();
     if (!video.paused) return;
     const p = video.play();
+    // Resume the soundtrack in the same tick as play(): the buffer is already
+    // decoded and the audio output already open, so there is nothing to wait
+    // for. (The 'playing' event re-syncs if the picture needs to rebuffer.)
+    if (engineOwnsAudio(video) && video.readyState >= 3) syncReelAudio(video);
     if (p && p.catch) {
         p.then(() => {
             if (index !== activeTargetIndex && index !== currentIndex) {
@@ -1274,7 +1279,7 @@ const reelAudio = {
     startCtxTime: 0,
     startOffset: 0,
 };
-const REEL_AUDIO_MAX_BUFFERS = 6;
+const REEL_AUDIO_MAX_BUFFERS = 8;
 const REEL_AUDIO_MAX_BYTES = 80 * 1024 * 1024;
 const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
 
@@ -1313,7 +1318,9 @@ function getReelBuffer(src) {
 
 // Decode a clip's soundtrack ahead of time (active reel + neighbours).
 function prefetchReelAudio(src) {
-    if (!src || reelAudio.buffers.has(src)) return;
+    if (!src) return;
+    try { src = new URL(src, location.href).href; } catch (e) {} // match video.src's absolute form
+    if (reelAudio.buffers.has(src)) return;
     const ctx = ensureReelAudioCtx();
     if (!ctx) return;
     reelAudio.buffers.set(src, 'pending');
@@ -1517,7 +1524,9 @@ function playActiveVideo(index) {
     hideAllSpeedDisclaimers();
     const activeCardForSpeed = getCardEl(index);
     const activeVideoForSpeed = activeCardForSpeed ? activeCardForSpeed.querySelector('.reel-video') : null;
-    if (activeVideoForSpeed) setPlaybackRate(activeVideoForSpeed, 1);
+    // Only touch the rate when it actually changed - each write arms the
+    // phantom-seek guard and can make iOS re-buffer.
+    if (activeVideoForSpeed && activeVideoForSpeed.playbackRate !== 1) setPlaybackRate(activeVideoForSpeed, 1);
     const newWindow = new Set();
     for (let d = -1; d <= 1; d++) {
         const i = index + d;
@@ -1600,6 +1609,12 @@ function playActiveVideo(index) {
     });
 
     loadedVideoWindow = newWindow;
+    // Decode soundtracks one further out so a fast double-swipe never lands on
+    // a clip whose sound is still decoding (that falls back to the flaky path).
+    for (const d of [-2, 2]) {
+        const w = feedData[index + d];
+        if (w) prefetchReelAudio(w.videoSrc || `videos/${w.word}.mp4`);
+    }
     updateAllPlayIconVisibilities();
     localStorage.setItem('gre_reels_index', index);
 
@@ -4263,6 +4278,11 @@ function updateHomeStats() {
     if (pctEl) pctEl.textContent = totalWords > 0 ? `${pct}% learned` : 'Import clips to begin';
     if (fillEl) fillEl.style.width = pct + '%';
 
+    // Warm the soundtracks the user is most likely to open first.
+    try {
+        const wi = findWotdClipIndex();
+        [wi, 0, 1].forEach(i => { const w = appData[i]; if (i >= 0 && w) prefetchReelAudio(w.videoSrc || `videos/${w.word}.mp4`); });
+    } catch (e) {}
     // Re-pick when clips were imported and today's word has none yet.
     if (!homeWotdRendered || (appData.length && findWotdClipIndex() < 0)) renderHomeWordOfDay(false);
     else updateWotdPlayButton();
