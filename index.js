@@ -1206,7 +1206,6 @@ function togglePlayPauseSoft(index) {
         startReelPlayback(video, index);
     } else {
         reelPauseStates[index] = true;
-        video._pausedAt = video.currentTime;
         video.pause();
         if (reelAudio.nodeVideo === video) stopReelAudio(); // don't wait for the async 'pause' event
     }
@@ -1226,24 +1225,6 @@ function startReelPlayback(video, index) {
     video.volume = 1.0;
     resumeReelAudio();
     if (!video.paused) return;
-    // iOS reopens the audio session on play() (150-700ms) while the picture clock
-    // keeps running, so the frame jumps ahead. Put it back where the user paused.
-    const resumeAt = video._pausedAt;
-    video._pausedAt = null;
-    if (typeof resumeAt === 'number' && !video._resumeFix) {
-        video._resumeFix = true;
-        const fix = () => {
-            video._resumeFix = false;
-            if (video.paused || video.seeking) return;
-            const ahead = video.currentTime - resumeAt;
-            if (ahead > 0.12 && ahead < 1.5) {
-                markLegitSeek(video);
-                try { video.currentTime = resumeAt; } catch (e) {}
-            }
-        };
-        video.addEventListener('playing', fix, { once: true });
-        setTimeout(() => { video._resumeFix = false; }, 1500);
-    }
     const p = video.play();
     // Resume the soundtrack in the same tick as play(): the buffer is already
     // decoded and the audio output already open, so there is nothing to wait
@@ -1650,7 +1631,41 @@ function syncReelAudioToActive() {
     else stopReelAudio();
 }
 
+// Audio-session keeper. On iOS, pausing an unmuted <video> closes the page's audio
+// output and play() has to reopen it (150-700ms: late sound, picture jumping ahead).
+// An inaudible looping <audio> keeps the output open for the whole session, so
+// the video's pause/resume and a new clip's first sound become instant.
+let sessionKeeper = null;
+function ensureSessionKeeper() {
+    try {
+        if (!sessionKeeper) {
+            const rate = 8000, n = rate; // 1s of silence, 8-bit mono
+            const buf = new Uint8Array(44 + n);
+            const dv = new DataView(buf.buffer);
+            const w = (o, t) => { for (let i = 0; i < t.length; i++) buf[o + i] = t.charCodeAt(i); };
+            w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVEfmt ');
+            dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+            dv.setUint32(24, rate, true); dv.setUint32(28, rate, true);
+            dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); w(36, 'data'); dv.setUint32(40, n, true);
+            buf.fill(128, 44); // 8-bit PCM silence is 0x80
+            const a = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
+            a.loop = true; a.preload = 'auto'; a.setAttribute('playsinline', '');
+            a.addEventListener('play', () => adbg('keeper play'));
+            a.addEventListener('pause', () => adbg('keeper pause'));
+            sessionKeeper = a;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') ensureSessionKeeper(); else a.pause();
+            });
+        }
+        if (sessionKeeper.paused && document.visibilityState === 'visible') {
+            const p = sessionKeeper.play();
+            if (p && p.catch) p.catch(e => adbg('keeper play refused: ' + (e && e.name)));
+        }
+    } catch (e) { adbg('keeper error: ' + e); }
+}
+
 function blessVideoPool() {
+    ensureSessionKeeper();
     const ctx = ensureReelAudioCtx();
     if (ctx) {
         // Unlocking Web Audio on iOS needs a sound started inside a gesture.
