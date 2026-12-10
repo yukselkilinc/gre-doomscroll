@@ -1206,6 +1206,7 @@ function togglePlayPauseSoft(index) {
         startReelPlayback(video, index);
     } else {
         reelPauseStates[index] = true;
+        video._pausedAt = video.currentTime;
         video.pause();
         if (reelAudio.nodeVideo === video) stopReelAudio(); // don't wait for the async 'pause' event
     }
@@ -1225,6 +1226,24 @@ function startReelPlayback(video, index) {
     video.volume = 1.0;
     resumeReelAudio();
     if (!video.paused) return;
+    // iOS reopens the audio session on play() (150-700ms) while the picture clock
+    // keeps running, so the frame jumps ahead. Put it back where the user paused.
+    const resumeAt = video._pausedAt;
+    video._pausedAt = null;
+    if (typeof resumeAt === 'number' && !video._resumeFix) {
+        video._resumeFix = true;
+        const fix = () => {
+            video._resumeFix = false;
+            if (video.paused || video.seeking) return;
+            const ahead = video.currentTime - resumeAt;
+            if (ahead > 0.12 && ahead < 1.5) {
+                markLegitSeek(video);
+                try { video.currentTime = resumeAt; } catch (e) {}
+            }
+        };
+        video.addEventListener('playing', fix, { once: true });
+        setTimeout(() => { video._resumeFix = false; }, 1500);
+    }
     const p = video.play();
     // Resume the soundtrack in the same tick as play(): the buffer is already
     // decoded and the audio output already open, so there is nothing to wait
@@ -1270,6 +1289,10 @@ let videoPoolBlessed = false;
 // mute state, while the element is natively muted whenever this engine is
 // providing its sound. Falls back to the video's own audio while a soundtrack
 // is still decoding, if decoding fails, and at 2x (to keep pitch correction).
+// Master switch. false = sound comes from the <video> element itself, exactly like a
+// plain video player. The split-soundtrack engines below are kept but disabled: they
+// fixed iOS's slow audio resume but caused repeating / desynced sound in practice.
+const SPLIT_AUDIO = false;
 const reelAudio = {
     ctx: null,
     gain: null,
@@ -1302,7 +1325,7 @@ const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototy
 // always natively muted (so it never opens/closes the iOS audio session ->
 // resume is instant and the picture can't skip), and the <audio> element
 // carries the sound, re-aligned to the picture whenever it (re)starts.
-const elAudio = { on: !(window.AudioContext || window.webkitAudioContext) };
+const elAudio = { on: SPLIT_AUDIO && !(window.AudioContext || window.webkitAudioContext) };
 const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
 
 function createReelAudioEl(video) {
@@ -1415,6 +1438,7 @@ function syncElAudio(video) {
 }
 
 function ensureReelAudioCtx() {
+    if (!SPLIT_AUDIO) return null;
     if (reelAudio.ctx) return reelAudio.ctx;
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) { adbgOnce('ctx', 'no AudioContext in this browser'); return null; }
