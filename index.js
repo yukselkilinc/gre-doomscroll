@@ -33,10 +33,6 @@ let loadedVideoWindow = new Set();
 // Index of the single card currently showing the comments drawer (-1 = none), so
 // closeComments() only ever has to touch that one card instead of every card.
 let commentsCardIndex = -1;
-// Debounce handle used to "settle" fast/flicked scrolling before we commit to
-// switching the active video (see setupScrollListener below).
-let scrollSettleTimer = null;
-const SCROLL_SETTLE_DELAY = 0; // ms - neighbours are pre-decoded and start muted, so switch immediately
 
 // O(1) lookup for a reel-card element by index (replaces document.querySelectorAll('.reel-card')[idx])
 function getCardEl(idx) {
@@ -432,7 +428,7 @@ function createReelCardElement(w, idx) {
         <!-- Video Container -->
         <div class="reel-video-container w-full h-full relative flex items-center justify-center bg-gradient-to-b from-neutral-950 via-neutral-900 to-black overflow-hidden" onpointerdown="onCardDown(event, ${idx})" onpointerup="onCardUp(event, ${idx})">
             <!-- The actual <video> element is attached here on demand from a shared
-                 pool (see attachVideoToCard) - it is not part of this template. -->
+                 pool (see player.js) - it is not part of this template. -->
 
             <!-- Centered Play Icon Overlay (indicates video is paused) -->
             <div class="play-pause-overlay absolute inset-0 pointer-events-none opacity-0 z-20 transition-opacity duration-200">
@@ -519,211 +515,26 @@ function createReelCardElement(w, idx) {
     return card;
 }
 
-// --- Reusable <video> element pool -----------------------------------------
-// Constantly creating and destroying <video> elements as cards hydrate/dehydrate
-// (which is what earlier versions of this file did) causes real, intermittent
-// playback hiccups on mobile WebKit - the media pipeline doesn't always recover
-// cleanly from rapid element churn, which is what caused reels to randomly land
-// paused a few swipes into a session. Instead, a small pool of real <video>
-// elements is created once and reused for the whole session: as a card enters
-// the active video window it "borrows" a free pooled element (or the least
-// recently used one) and reparents it into its container; leaving cards return
-// their element to the pool instead of destroying it.
-let videoPool = [];
-const VIDEO_POOL_SIZE = 4; // active reel + 2 neighbours + 1 spare (import / jump)
-let cardVideoMap = new Map(); // cardIndex -> the pooled <video> element attached to it
-
-function pooledVideoAssignedIndex(video) {
-    const raw = video.dataset.assignedIndex;
-    return raw === undefined || raw === '' ? -1 : parseInt(raw, 10);
-}
-
-// iOS Safari seeks back to the nearest sync point (~t=0 on short clips) when a
-// playing, not-fully-buffered video's playbackRate changes - which reads as the
-// clip "starting over" on 2x-hold and again on release. Every rate change must
-// therefore be routed through here so we can arm a short-lived guard; the
-// seeked/timeupdate listeners in createPooledVideoElement cancel any phantom
-// backward jump by restoring the forward-most position seen since arming.
-function setPlaybackRate(video, rate) {
-    if (!video) return;
-    // Preserve an already-armed guard's snapshot instead of re-snapshotting:
-    // repeated rate writes during a drag can fire while iOS has already snapped
-    // currentTime toward 0, and overwriting the guard there would permanently
-    // lose the position the user was actually watching.
-    if (video.dataset.guardArmed !== '1') {
-        video.dataset.guardMax = String(video.currentTime || 0);
-        video.dataset.guardArmed = '1';
+// --- Reel playback ----------------------------------------------------------
+// All <video> handling lives in player.js (ReelPlayer). This file only tells it
+// what we WANT (which clip is active, user-paused, held, speed, muted).
+ReelPlayer.configure({
+    count: () => getActiveFeed().length,
+    container: (idx) => {
+        const card = getCardEl(idx);
+        return card && card.dataset.hydrated === 'true' ? card.querySelector('.reel-video-container') : null;
+    },
+    src: (idx) => {
+        const w = getActiveFeed()[idx];
+        return w ? (w.videoSrc || `videos/${w.word}.mp4`) : '';
+    },
+    onAttach: (video) => applyFillModeToVideo(video),
+    onChange: (idx) => updatePlayIconVisibility(idx),
+    onMedia: (idx, type) => {
+        if (type === 'loadedmetadata') updateDefinitionMaxWidths(idx);
+        if (type === 'play' || type === 'pause') suppressMediaSessionSurface();
     }
-    video.playbackRate = rate;
-    // Self-disarm in case no seeked event fires (desktop / already-buffered
-    // playback) so the guard can never linger and swallow a later legit seek.
-    setTimeout(() => { delete video.dataset.guardArmed; }, 700);
-}
-
-// Disarms the rate-change seek guard after an intentional currentTime write
-// (attach reset, saved-position restore, ended reset) so it never overrides a
-// legitimate seek. A natural end-of-loop restart needs no exemption here - the
-// seeked listener's end-of-loop check already leaves those alone.
-function markLegitSeek(video) {
-    if (!video) return;
-    delete video.dataset.guardArmed;
-    delete video.dataset.guardMax;
-}
-
-function createPooledVideoElement() {
-    const video = document.createElement('video');
-    video.className = 'reel-video';
-    video.loop = true;
-    video.playsInline = true;
-    video.setAttribute('webkit-playsinline', '');
-    if (elAudio.on) video._aud = createReelAudioEl(video);
-    installLogicalMute(video);
-    video.muted = true;
-    video.preservesPitch = true;
-    video.webkitPreservesPitch = true;
-    video.mozPreservesPitch = true;
-    video.preload = 'none';
-    video.dataset.assignedIndex = '';
-
-    // Never let this show up as OS-level "Now Playing" media (Dynamic Island,
-    // Control Center, lock screen, AirPlay picker, etc.) - short vocab clips
-    // constantly swapping out shouldn't ever surface there, exactly like
-    // Instagram/TikTok's web apps.
-    video.disableRemotePlayback = true;
-    video.setAttribute('disableRemotePlayback', '');
-    video.setAttribute('disablePictureInPicture', '');
-    video.setAttribute('x-webkit-airplay', 'deny');
-
-    // Listeners read the index currently assigned to THIS element (rather than
-    // capturing one in a closure), since the same element gets reused across
-    // many different cards over the course of a scrolling session.
-    video.addEventListener('play', () => {
-        updatePlayIconVisibility(pooledVideoAssignedIndex(video));
-        suppressMediaSessionSurface();
-    });
-    video.addEventListener('playing', () => {
-        const idx = pooledVideoAssignedIndex(video);
-        updatePlayIconVisibility(idx);
-        suppressMediaSessionSurface();
-        if (idx === currentIndex && !isAppMuted) {
-            video.muted = false;
-            video.volume = 1.0;
-        }
-    });
-    video.addEventListener('pause', () => {
-        updatePlayIconVisibility(pooledVideoAssignedIndex(video));
-        suppressMediaSessionSurface();
-    });
-    video.addEventListener('canplay', () => updatePlayIconVisibility(pooledVideoAssignedIndex(video)));
-    video.addEventListener('loadedmetadata', () => updateDefinitionMaxWidths(pooledVideoAssignedIndex(video)));
-
-    // iOS Safari phantom-seek guard: when setPlaybackRate arms the guard during
-    // a rate change, AVPlayer's snap-back to the nearest sync point manifests as
-    // a currentTime drop. Forward-track the highest position seen while the
-    // guard is armed (so a restore lands where playback actually got to, even
-    // after a long hold or repeated re-arms), and on any seeked that falls well
-    // behind that position, restore it.
-    video.addEventListener('timeupdate', () => {
-        if (video.dataset.guardArmed !== '1') return;
-        const guardMax = parseFloat(video.dataset.guardMax || '0');
-        if (isFinite(guardMax) && video.currentTime > guardMax) {
-            video.dataset.guardMax = String(video.currentTime);
-        }
-    });
-    video.addEventListener('seeked', () => {
-        if (video.dataset.guardArmed !== '1') return;
-        const guardMax = parseFloat(video.dataset.guardMax);
-        if (!isFinite(guardMax)) { delete video.dataset.guardArmed; return; }
-        const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
-        // A backward jump that isn't a natural end-of-loop restart.
-        if (video.currentTime < guardMax - 0.4 && guardMax < dur - 0.4) {
-            try { video.currentTime = guardMax; } catch (e) {}
-            // Stay armed (the setPlaybackRate disarm timer cleans up) so a
-            // second phantom seek iOS performs right after the restore is also
-            // caught instead of slipping through and restarting the clip. The
-            // restore's own seeked event disarms the guard normally.
-        } else {
-            delete video.dataset.guardArmed;
-        }
-    });
-
-    return video;
-}
-
-function acquirePooledVideo() {
-    const inUse = new Set(cardVideoMap.values());
-    let video = videoPool.find(v => !inUse.has(v));
-    if (!video) {
-        video = createPooledVideoElement();
-        videoPool.push(video);
-    }
-    return video;
-}
-
-// Ensures the card at `idx` has a pooled <video> element attached to its
-// container, borrowing one from the pool (or reusing whichever is already
-// attached) rather than creating a new element. Returns the video element, or
-// null if the card isn't hydrated (shouldn't normally happen for indices this
-// is called with).
-function attachVideoToCard(idx) {
-    const card = getCardEl(idx);
-    if (!card || card.dataset.hydrated !== 'true') return null;
-
-    let video = cardVideoMap.get(idx);
-    if (video && video.isConnected && pooledVideoAssignedIndex(video) === idx) return video;
-
-    const container = card.querySelector('.reel-video-container');
-    if (!container) return null;
-
-    video = acquirePooledVideo();
-    // Reset it for its new assignment - always start muted (see playActiveVideo
-    // for why: browsers reliably allow muted autoplay even outside a direct
-    // user gesture, e.g. scroll momentum, whereas unmuted autoplay in that
-    // situation is frequently blocked).
-    if (!video.paused) video.pause();
-    video.muted = true;
-    setPlaybackRate(video, 1);
-    video.removeAttribute('src');
-    video.load();
-    video.preload = 'none';
-    video.currentTime = 0;
-    markLegitSeek(video);
-    video.dataset.assignedIndex = String(idx);
-
-    const feedData = getActiveFeed();
-    const w = feedData[idx];
-    const videoSrc = w ? (w.videoSrc || `videos/${w.word}.mp4`) : '';
-    if (videoSrc) video.setAttribute('data-src', videoSrc);
-    else video.removeAttribute('data-src');
-
-    const overlay = container.querySelector('.play-pause-overlay');
-    if (overlay) container.insertBefore(video, overlay);
-    else container.appendChild(video);
-
-    applyFillModeToVideo(video);
-
-    cardVideoMap.set(idx, video);
-    return video;
-}
-
-// Returns a card's pooled video back to the pool (paused, muted, unloaded) so
-// it's available for reuse by whichever card needs one next, without ever
-// destroying the element itself.
-function detachVideoFromCard(idx) {
-    const video = cardVideoMap.get(idx);
-    if (!video) return;
-    video.muted = true;
-    if (!video.paused) video.pause();
-    if (video.hasAttribute('src') || (video.src && video.src !== '')) {
-        video.removeAttribute('src');
-        video.load();
-    }
-    video.preload = 'none';
-    video.dataset.assignedIndex = '';
-    if (video.parentElement) video.parentElement.removeChild(video);
-    cardVideoMap.delete(idx);
-    loadedVideoWindow.delete(idx);
-}
+});
 
 // Ensures only cards within HYDRATE_RADIUS of centerIndex have a real DOM (video,
 // buttons, overlays); everything else is swapped down to a lightweight placeholder.
@@ -744,11 +555,10 @@ function hydrateWindow(centerIndex) {
         if (i === currentIndex) continue; // never tear down the reel that's actually playing right now
         const el = allCardEls[i];
         if (el && el.dataset.hydrated === 'true') {
-            detachVideoFromCard(i);
+            ReelPlayer.release(i);
             const placeholder = createPlaceholderElement(i);
             el.replaceWith(placeholder);
             allCardEls[i] = placeholder;
-            if (reelsObserver) reelsObserver.observe(placeholder);
             loadedVideoWindow.delete(i);
         }
     }
@@ -760,7 +570,6 @@ function hydrateWindow(centerIndex) {
             const full = createReelCardElement(feedData[i], i);
             el.replaceWith(full);
             allCardEls[i] = full;
-            if (reelsObserver) reelsObserver.observe(full);
         }
     }
 
@@ -778,23 +587,13 @@ function renderReelsFeed(targetIndex) {
     // preserves the exact paused frame when navigating away from and back to
     // the reels page. We skip neighboring preloaded reels — their currentTimes
     // are unreliable (usually 0 or a fraction of a second from pre-buffering).
-    cardVideoMap.forEach((video, idx) => {
-        if (video && typeof video.currentTime === 'number' && !isNaN(video.currentTime)) {
-            if (reelPauseStates[idx] || idx === currentIndex) {
-                reelSavedTimes[idx] = video.currentTime;
-            }
+    getLoadedIndices().forEach((idx) => {
+        const t = ReelPlayer.timeOf(idx);
+        if (typeof t === 'number' && !isNaN(t) && (reelPauseStates[idx] || idx === currentIndex)) {
+            reelSavedTimes[idx] = t;
         }
     });
-
-    // Detach (not destroy) any pooled videos before wiping the feed's DOM, so the
-    // <video> elements themselves survive for reuse in the freshly rendered feed
-    // instead of being thrown away and recreated.
-    cardVideoMap.forEach(video => {
-        if (!video.paused) video.pause();
-        video.muted = true;
-        video.dataset.assignedIndex = '';
-    });
-    cardVideoMap = new Map();
+    ReelPlayer.releaseAll();
     feed.innerHTML = '';
     allCardEls = new Array(feedData.length);
     loadedVideoWindow = new Set();
@@ -956,37 +755,15 @@ function toggleAudioMute(e, index) {
     isMuteButtonPressed = true;
     setTimeout(() => { isMuteButtonPressed = false; }, 0);
     userHasInteracted = true;
-    const targetIdx = (typeof index === 'number' && !isNaN(index)) ? index : currentIndex;
-    const card = getCardEl(targetIdx);
-    const video = card ? card.querySelector('.reel-video') : null;
-
-    if (video) {
-        if (video.muted) {
-            video.muted = false;
-            isAppMuted = false;
-        } else {
-            video.muted = true;
-            isAppMuted = true;
-        }
-    } else {
-        isAppMuted = !isAppMuted;
-    }
+    isAppMuted = !isAppMuted;
+    ReelPlayer.setMuted(isAppMuted);
     requestAnimationFrame(() => updateMuteButtonIcons());
 }
 
 // Synchronous mobile audio unlocker on touch/click gestures
 function unlockMobileAudio() {
     userHasInteracted = true;
-    blessVideoPool();
-    if (isAppMuted) return;
-    const card = getCardEl(currentIndex);
-    if (card) {
-        const v = card.querySelector('.reel-video');
-        if (v) {
-            v.muted = false;
-            v.volume = 1.0;
-        }
-    }
+    ReelPlayer.bless();
 }
 
 ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'click'].forEach(evtName => {
@@ -1188,674 +965,39 @@ function updateAllPlayIconVisibilities() {
     indices.forEach(idx => updatePlayIconVisibility(idx));
 }
 
-// Play/pause for the CURRENTLY ACTIVE reel.
-// NOTE: the old "soft pause" (playbackRate = 0) is gone. On iOS WebKit, flipping
-// playbackRate 0 <-> 1 rapidly desyncs AVPlayer's audio renderer, which is the
-// "sound disappears when I spam play/pause" bug. Instagram/TikTok just use the
-// real pause()/play() - called synchronously INSIDE the tap handler so the
-// browser counts it as user-initiated and never blocks audio.
+// Play/pause for the CURRENTLY ACTIVE reel. Flips ONE boolean (the wanted state);
+// ReelPlayer turns it into exactly one play() or pause(). Because nothing here
+// reads the element's current state, any number of rapid taps ends in the
+// correct final state - tap parity decides, never timing.
 function togglePlayPauseSoft(index) {
     if (isMuteButtonPressed) return;
-    const card = getCardEl(index);
-    if (!card) return;
-    const video = card.querySelector('.reel-video');
-    if (!video || video.classList.contains('hidden')) return;
-
-    if (reelPauseStates[index] || video.paused) {
-        reelPauseStates[index] = false;
-        startReelPlayback(video, index);
-    } else {
-        reelPauseStates[index] = true;
-        video.pause();
-        if (reelAudio.nodeVideo === video) stopReelAudio(); // don't wait for the async 'pause' event
-    }
+    if (index !== ReelPlayer.activeIndex()) return;
+    reelPauseStates[index] = !reelPauseStates[index];
+    ReelPlayer.setUserPaused(reelPauseStates[index]);
     updatePlayIconVisibility(index);
 }
 
-// Starts (or resumes) a reel with sound in a single play() call - no
-// muted-start-then-unmute dance, which on iOS can leave a reel silent or
-// even pause it again. Muted is only a fallback if the browser refuses
-// unmuted playback (e.g. before the user has ever touched the page); the
-// next tap anywhere then restores sound via unlockMobileAudio.
-function startReelPlayback(video, index) {
-    if (!video) return;
-    const wantRate = (speedLocked && index === currentIndex) ? 2 : 1;
-    if (video.playbackRate !== wantRate) setPlaybackRate(video, wantRate);
-    video.muted = isAppMuted;
-    video.volume = 1.0;
-    resumeReelAudio();
-    if (!video.paused) return;
-    const p = video.play();
-    // Resume the soundtrack in the same tick as play(): the buffer is already
-    // decoded and the audio output already open, so there is nothing to wait
-    // for. (The 'playing' event re-syncs if the picture needs to rebuffer.)
-    if (engineOwnsAudio(video) && video.readyState >= 3) syncReelAudio(video);
-    if (p && p.catch) {
-        p.then(() => {
-            if (index !== activeTargetIndex && index !== currentIndex) {
-                video.muted = true;
-                video.pause();
-            }
-        }).catch(err => {
-            if (err && err.name === 'NotAllowedError' && !video.muted) {
-                video.muted = true;
-                video.play().catch(() => {});
-            }
-        });
-    }
-}
-
-// Once per session, on the first real tap, "bless" every pooled <video> by
-// calling play() on it inside that gesture. iOS Safari then lets those exact
-// elements play WITH sound later even when play() comes from scrolling (an
-// IntersectionObserver callback), which is how reels start instantly with
-// audio after a swipe instead of starting muted and unmuting late.
-let videoPoolBlessed = false;
-
-// --- Reel soundtrack engine ---------------------------------------------------
-// Why: on iOS, a <video>'s own audio output shuts down on pause() and takes
-// ~0.5-1s to come back on play(), so quick pause/resume = silence. Routing the
-// element through Web Audio (createMediaElementSource) is worse on iOS: the
-// tap re-buffers after every pause, making the picture skip and audio drop.
-//
-// What native apps effectively do, rebuilt for the web: the <video> plays
-// MUTED (muted video never touches the audio session, so it also starts
-// faster), and the clip's soundtrack is decoded once into an AudioBuffer and
-// played through one AudioContext that stays open for the whole session.
-// Pause = stop the buffer; resume = restart it at exactly video.currentTime.
-// That's sample-accurate and instant, no matter how fast you spam it.
-//
-// Every pooled video's `muted` property is overridden (see
-// installLogicalMute): app code keeps reading/writing it as the user-facing
-// mute state, while the element is natively muted whenever this engine is
-// providing its sound. Falls back to the video's own audio while a soundtrack
-// is still decoding, if decoding fails, and at 2x (to keep pitch correction).
-// Master switch. false = sound comes from the <video> element itself, exactly like a
-// plain video player. The split-soundtrack engines below are kept but disabled: they
-// fixed iOS's slow audio resume but caused repeating / desynced sound in practice.
-const SPLIT_AUDIO = false;
-const reelAudio = {
-    ctx: null,
-    gain: null,
-    buffers: new Map(),   // src -> AudioBuffer | 'pending' | 'none'
-    order: [],            // LRU of decoded srcs
-    node: null,
-    nodeVideo: null,
-    startCtxTime: 0,
-    startOffset: 0,
-};
-const REEL_AUDIO_MAX_BUFFERS = 8;
-// Diagnostics hook (no-op unless the page was opened with ?debug=1).
-function adbg(msg) { try { if (window.__dbg) window.__dbg('AUD', msg); } catch (e) {} }
-const _adbgSeen = {};
-// Log a repeating message at most once per 2s (the log is a small ring buffer).
-function adbgOnce(key, msg) {
-    const now = performance.now();
-    if (_adbgSeen[key] && now - _adbgSeen[key].t < 2000 && _adbgSeen[key].m === msg) return;
-    _adbgSeen[key] = { t: now, m: msg };
-    adbg(msg);
-}
-const srcTail = u => String(u || '').split('/').pop().slice(-28);
-const REEL_AUDIO_MAX_BYTES = 80 * 1024 * 1024;
-const nativeMutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
-
-// --- Element soundtrack (used when Web Audio is unavailable) -------------------
-// Some iPhones expose no AudioContext at all (e.g. Lockdown Mode or a disabled
-// Safari feature flag), so the buffered engine below can't run. The same idea
-// is then done with one hidden <audio> element per pooled video: the VIDEO is
-// always natively muted (so it never opens/closes the iOS audio session ->
-// resume is instant and the picture can't skip), and the <audio> element
-// carries the sound, re-aligned to the picture whenever it (re)starts.
-const elAudio = { on: SPLIT_AUDIO && !(window.AudioContext || window.webkitAudioContext) };
-const SILENT_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
-
-function createReelAudioEl(video) {
-    const a = new Audio();
-    a.preload = 'auto';
-    a.loop = true;
-    a.playsInline = true;
-    a.setAttribute('playsinline', '');
-    a.disableRemotePlayback = true;
-    a.preservesPitch = true; a.webkitPreservesPitch = true;
-    a._video = video;
-    a._failed = false;
-    a.addEventListener('error', () => {
-        if (!a.getAttribute('src') || a._blessing) return;
-        a._failed = true;
-        adbg('audio element error: ' + (a.error ? a.error.code + ' ' + (a.error.message || '') : '?') + ' ' + srcTail(a.src));
-        applyNativeMute(video);
-    });
-    const hand = () => {
-        if (a._blessing) return;
-        applyNativeMute(video);
-        if (video === getActiveReelVideo() && !video.paused) syncReelAudio(video);
-    };
-    a.addEventListener('loadedmetadata', hand);
-    a.addEventListener('canplay', hand);
-    // When the sound actually starts (after any session start-up delay) the
-    // picture has moved on - jump the sound to where the picture is NOW.
-    // ONE alignment per start. (Aligning on every 'playing' is a trap: a seek
-    // makes the element re-buffer, which fires 'playing' again, which seeks
-    // again - the sound then stutters in and out forever.)
-    a.addEventListener('playing', () => {
-        if (a._blessing) return;
-        suppressMediaSessionSurface();
-        if (a._needAlign && reelAudio.nodeVideo === video && !video.paused) {
-            a._needAlign = false;
-            const d = video.currentTime - a.currentTime;
-            if (Math.abs(d) > 0.2) {
-                // Aim slightly ahead: the seek itself takes ~100ms to land.
-                try { a.currentTime = video.currentTime + 0.1; a._lastFix = performance.now(); } catch (e) {}
-            }
-        }
-    });
-    if (typeof window.__dbg === 'function') {
-        ['play', 'playing', 'pause', 'waiting', 'seeking', 'seeked', 'stalled', 'ended'].forEach(ev =>
-            a.addEventListener(ev, () => { if (!a._blessing) adbg('a:' + ev + ' #' + (video.dataset.assignedIndex || '?') + ' at=' + a.currentTime.toFixed(2) + ' vt=' + video.currentTime.toFixed(2) + ' rs=' + a.readyState); }));
-    }
-    a.addEventListener('play', suppressMediaSessionSurface);
-    return a;
-}
-
-// Keep the audio element pointed at the same file as its video.
-function syncAudioSrc(video) {
-    const a = video && video._aud;
-    if (!a || a._blessing) return;
-    const src = video.getAttribute('src') ? video.src : '';
-    if (src) {
-        if (a.src !== src) { a._failed = false; a.src = src; a.load(); }
-    } else if (a.getAttribute('src')) {
-        try { a.pause(); } catch (e) {}
-        a.removeAttribute('src');
-        a.load();
-    }
-}
-
-// Unlock every pooled audio element inside the first user gesture: a short
-// silent play() is what lets later, script-driven play() calls make sound.
-function blessAudioElements() {
-    videoPool.forEach(v => {
-        const a = v._aud;
-        if (!a || a._blessed) return;
-        a._blessed = true;
-        a._blessing = true;
-        const prev = a.getAttribute('src');
-        a.src = SILENT_WAV;
-        const done = () => {
-            a._blessing = false;
-            try { a.pause(); } catch (e) {}
-            if (prev) { a.src = prev; a.load(); } else { a.removeAttribute('src'); a.load(); }
-            syncAudioSrc(v);
-        };
-        const pr = a.play();
-        if (pr && pr.then) pr.then(done, done); else done();
-    });
-}
-
-function syncElAudio(video) {
-    const a = video && video._aud;
-    if (!a || video !== getActiveReelVideo() || video.paused || !engineOwnsAudio(video)) {
-        if (video && video === getActiveReelVideo() && !video.paused) {
-            adbgOnce('skip', 'el-sync SKIPPED: audio ' + (a ? ('rs=' + a.readyState + (a._failed ? ' FAILED' : '') + (a.getAttribute('src') ? '' : ' nosrc')) : 'missing'));
-        }
-        if (reelAudio.nodeVideo === video) stopReelAudio();
-        return;
-    }
-    if (reelAudio.nodeVideo && reelAudio.nodeVideo !== video) stopReelAudio();
-    if (a.playbackRate !== video.playbackRate) a.playbackRate = video.playbackRate;
-    if (a.muted !== !!video._wantMuted) a.muted = !!video._wantMuted;
-    reelAudio.nodeVideo = video;
-    if (a.paused) {
-        // Position it before starting (cheap while paused); the 'playing'
-        // handler does the single fine alignment once sound is really flowing.
-        if (Math.abs(a.currentTime - video.currentTime) > 0.25) { try { a.currentTime = video.currentTime; } catch (e) {} }
-        a._needAlign = true;
-        const pr = a.play();
-        if (pr && pr.catch) pr.catch(err => {
-            adbg('audio element play() rejected: ' + (err && err.name));
-            if (err && err.name === 'NotAllowedError') { a._failed = true; applyNativeMute(video); }
-        });
-    }
-}
-
-function ensureReelAudioCtx() {
-    if (!SPLIT_AUDIO) return null;
-    if (reelAudio.ctx) return reelAudio.ctx;
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) { adbgOnce('ctx', 'no AudioContext in this browser'); return null; }
-    // Web Audio obeys the iOS silent switch unless the page asks for a
-    // media-playback session (Safari 16.4+).
-    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; }
-    catch (e) { adbgOnce('ctx', 'audioSession failed: ' + e); }
-    let ctx = null;
-    try { ctx = new Ctx({ latencyHint: 'interactive' }); }
-    catch (e) {
-        adbgOnce('ctx', 'AudioContext(opts) threw: ' + e);
-        try { ctx = new Ctx(); } catch (e2) { adbgOnce('ctx2', 'AudioContext() threw: ' + e2); return null; }
-    }
-    // Each remaining step is independent: a failure must never throw the
-    // context away (an earlier version did, silently disabling the engine).
-    let gain = null;
-    try { gain = ctx.createGain(); gain.connect(ctx.destination); }
-    catch (e) { adbgOnce('gain', 'gain setup threw: ' + e); }
-    reelAudio.ctx = ctx;
-    reelAudio.gain = gain;
-    adbg('AudioContext created, state=' + ctx.state + ' rate=' + ctx.sampleRate);
-    try {
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') resumeReelAudio();
-        });
-        ctx.onstatechange = () => { adbg('ctx state -> ' + ctx.state); if (ctx.state === 'running') syncReelAudioToActive(); };
-    } catch (e) { adbgOnce('evt', 'ctx listeners threw: ' + e); }
-    return ctx;
-}
-
-function resumeReelAudio() {
-    const ctx = reelAudio.ctx;
-    if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-}
-
-function getReelBuffer(src) {
-    const b = src ? reelAudio.buffers.get(src) : null;
-    return (b && typeof b === 'object') ? b : null;
-}
-
-// Decode a clip's soundtrack ahead of time (active reel + neighbours).
-function prefetchReelAudio(src) {
-    if (!src || elAudio.on) return;
-    try { src = new URL(src, location.href).href; } catch (e) {} // match video.src's absolute form
-    if (reelAudio.buffers.has(src)) return;
-    const ctx = ensureReelAudioCtx();
-    if (!ctx) return;
-    reelAudio.buffers.set(src, 'pending');
-    const tStart = performance.now();
-    adbg('prefetch ' + srcTail(src) + ' ctx=' + ctx.state);
-    fetch(src)
-        .then(r => {
-            const len = parseInt(r.headers.get('content-length') || '0', 10);
-            if (len && len > REEL_AUDIO_MAX_BYTES) throw new Error('too big ' + Math.round(len / 1048576) + 'MB');
-            return r.arrayBuffer();
-        })
-        .then(ab => { adbg('fetched ' + srcTail(src) + ' ' + (ab.byteLength / 1048576).toFixed(1) + 'MB'); return ab; })
-        .then(ab => new Promise((res, rej) => {
-            // Callback form for older Safari; promise form elsewhere.
-            const p = ctx.decodeAudioData(ab, res, rej);
-            if (p && p.then) p.then(res, rej);
-        }))
-        .then(buf => {
-            if (!buf || !buf.duration) throw new Error('empty');
-            adbg('DECODED ' + srcTail(src) + ' ' + buf.duration.toFixed(1) + 's ch=' + buf.numberOfChannels + ' in ' + ((performance.now() - tStart) | 0) + 'ms');
-            reelAudio.buffers.set(src, buf);
-            reelAudio.order.push(src);
-            while (reelAudio.order.length > REEL_AUDIO_MAX_BUFFERS) {
-                const old = reelAudio.order.shift();
-                if (reelAudio.nodeVideo && reelAudio.nodeVideo.src === old) { reelAudio.order.push(old); break; }
-                reelAudio.buffers.delete(old);
-            }
-            // If this clip is already on screen, hand its sound over to us now.
-            videoPool.forEach(v => { if (v.src === src) applyNativeMute(v); });
-            syncReelAudioToActive();
-        })
-        .catch(err => {
-            adbg('DECODE FAILED ' + srcTail(src) + ' : ' + (err && (err.name || '') + ' ' + (err.message || err)));
-            reelAudio.buffers.set(src, 'none');
-        });
-}
-
-// True when the engine (not the element) should be the one making sound.
-function engineOwnsAudio(video) {
-    if (elAudio.on) {
-        const a = video && video._aud;
-        return !!(a && !a._blessing && !a._failed && video.src && a.getAttribute('src') && a.src === video.src && a.readyState >= 1);
-    }
-    return !!(reelAudio.ctx && video && video.src && getReelBuffer(video.src) && video.playbackRate === 1);
-}
-
-function applyNativeMute(video) {
-    const want = !!video._wantMuted;
-    nativeMutedDesc.set.call(video, want || engineOwnsAudio(video));
-    if (video._aud) video._aud.muted = want;
-    if (video === reelAudio.nodeVideo && reelAudio.gain) {
-        reelAudio.gain.gain.value = want ? 0 : 1;
-    }
-}
-
-function installLogicalMute(video) {
-    video._wantMuted = true;
-    Object.defineProperty(video, 'muted', {
-        configurable: true,
-        get() { return !!video._wantMuted; },
-        set(v) {
-            video._wantMuted = !!v;
-            applyNativeMute(video);
-            if (!v && video === getActiveReelVideo()) syncReelAudio(video);
-        }
-    });
-    nativeMutedDesc.set.call(video, true);
-
-    const stopIfMine = () => { if (reelAudio.nodeVideo === video) stopReelAudio(); };
-    video.addEventListener('playing', () => syncReelAudio(video));
-    video.addEventListener('pause', stopIfMine);
-    video.addEventListener('waiting', stopIfMine);
-    video.addEventListener('seeking', stopIfMine);
-    video.addEventListener('emptied', stopIfMine);
-    video.addEventListener('seeked', () => { if (!video.paused) syncReelAudio(video); });
-    video.addEventListener('ratechange', () => {
-        applyNativeMute(video);
-        if (engineOwnsAudio(video) && !video.paused) syncReelAudio(video); else stopIfMine();
-    });
-    // Drift / loop guard: if the soundtrack and picture disagree by more than
-    // ~120ms (e.g. the video stalled briefly or looped), re-align.
-    video.addEventListener('loadstart', () => syncAudioSrc(video));
-    video.addEventListener('emptied', () => syncAudioSrc(video));
-    video.addEventListener('timeupdate', () => {
-        if (elAudio.on) {
-            const a = video._aud;
-            if (reelAudio.nodeVideo !== video || !a || video.paused) return;
-            if (a.paused) { syncElAudio(video); return; }
-            // Rare, gentle correction: big drift only, never while the element
-            // is still seeking/buffering, and at most once every 3 seconds.
-            if (a.seeking || a.readyState < 3) return;
-            const now = performance.now();
-            if (a._lastFix && now - a._lastFix < 3000) return;
-            const d = Math.abs(a.currentTime - video.currentTime);
-            const dur = a.duration || 0;
-            if (d > 0.45 && (!dur || d < dur - 0.45)) {
-                a._lastFix = now;
-                try { a.currentTime = video.currentTime + 0.1; } catch (e) {}
-            }
-            return;
-        }
-        if (reelAudio.nodeVideo !== video || !reelAudio.node || video.paused) return;
-        const buf = reelAudio.node.buffer;
-        const audioPos = (reelAudio.startOffset + (reelAudio.ctx.currentTime - reelAudio.startCtxTime)) % buf.duration;
-        const diff = Math.abs(audioPos - video.currentTime);
-        if (diff > 0.12 && diff < buf.duration - 0.12) syncReelAudio(video);
-    });
-}
-
-function getActiveReelVideo() {
-    const v = (typeof cardVideoMap !== 'undefined') ? cardVideoMap.get(currentIndex) : null;
-    return (v && pooledVideoAssignedIndex(v) === currentIndex) ? v : null;
-}
-
-function stopReelAudio() {
-    if (elAudio.on) {
-        const v = reelAudio.nodeVideo;
-        if (v && v._aud) { try { v._aud.pause(); } catch (e) {} }
-        reelAudio.nodeVideo = null;
-        return;
-    }
-    if (reelAudio.node) {
-        try { reelAudio.node.onended = null; reelAudio.node.stop(); } catch (e) {}
-        try { reelAudio.node.disconnect(); } catch (e) {}
-    }
-    reelAudio.node = null;
-    reelAudio.nodeVideo = null;
-}
-
-// (Re)start the soundtrack for `video` at its exact current position.
-function syncReelAudio(video) {
-    if (elAudio.on) return syncElAudio(video);
-    if (!video || video !== getActiveReelVideo() || video.paused || !engineOwnsAudio(video)) {
-        if (video && video === getActiveReelVideo() && !video.paused) {
-            adbgOnce('skip', 'sync SKIPPED (engine not owning): ctx=' + (reelAudio.ctx ? reelAudio.ctx.state : 'none') + ' buf=' + (typeof reelAudio.buffers.get(video.src) === 'object' ? 'ready' : reelAudio.buffers.get(video.src) || 'missing') + ' rate=' + video.playbackRate);
-        }
-        if (reelAudio.nodeVideo === video) stopReelAudio();
-        return;
-    }
-    const ctx = reelAudio.ctx;
-    if (ctx.state !== 'running') { adbg('sync WAITING: ctx=' + ctx.state); resumeReelAudio(); return; } // onstatechange re-syncs
-    stopReelAudio();
-    const buf = getReelBuffer(video.src);
-    const node = ctx.createBufferSource();
-    node.buffer = buf;
-    node.loop = !!video.loop;
-    node.connect(reelAudio.gain || ctx.destination);
-    // Sound leaves the speaker `outputLatency` after we schedule it, so start
-    // that far ahead in the track to land exactly on the visible frame.
-    const latency = (ctx.outputLatency || 0) + (ctx.baseLatency || 0);
-    const offset = Math.max(0, Math.min(buf.duration - 0.01, video.currentTime + latency));
-    node.start(0, offset);
-    adbg('sync START at ' + offset.toFixed(2) + 's (video ' + video.currentTime.toFixed(2) + ') nativeMuted=' + nativeMutedDesc.get.call(video));
-    reelAudio.node = node;
-    reelAudio.nodeVideo = video;
-    reelAudio.startCtxTime = ctx.currentTime + latency;
-    reelAudio.startOffset = offset - latency;
-    if (reelAudio.gain) reelAudio.gain.gain.value = video._wantMuted ? 0 : 1;
-}
-
-function syncReelAudioToActive() {
-    const v = getActiveReelVideo();
-    if (v) { applyNativeMute(v); syncReelAudio(v); }
-    else stopReelAudio();
-}
-
-// Audio-session keeper. On iOS, pausing an unmuted <video> closes the page's audio
-// output and play() has to reopen it (150-700ms: late sound, picture jumping ahead).
-// An inaudible looping <audio> keeps the output open for the whole session, so
-// the video's pause/resume and a new clip's first sound become instant.
-let sessionKeeper = null;
-function ensureSessionKeeper() {
-    try {
-        if (!sessionKeeper) {
-            const rate = 8000, n = rate; // 1s of silence, 8-bit mono
-            const buf = new Uint8Array(44 + n);
-            const dv = new DataView(buf.buffer);
-            const w = (o, t) => { for (let i = 0; i < t.length; i++) buf[o + i] = t.charCodeAt(i); };
-            w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVEfmt ');
-            dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-            dv.setUint32(24, rate, true); dv.setUint32(28, rate, true);
-            dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); w(36, 'data'); dv.setUint32(40, n, true);
-            buf.fill(128, 44); // 8-bit PCM silence is 0x80
-            const a = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
-            a.loop = true; a.preload = 'auto'; a.setAttribute('playsinline', '');
-            a.addEventListener('play', () => adbg('keeper play'));
-            a.addEventListener('pause', () => adbg('keeper pause'));
-            sessionKeeper = a;
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') ensureSessionKeeper(); else a.pause();
-            });
-        }
-        if (sessionKeeper.paused && document.visibilityState === 'visible') {
-            const p = sessionKeeper.play();
-            if (p && p.catch) p.catch(e => adbg('keeper play refused: ' + (e && e.name)));
-        }
-    } catch (e) { adbg('keeper error: ' + e); }
-}
-
-function blessVideoPool() {
-    ensureSessionKeeper();
-    const ctx = ensureReelAudioCtx();
-    if (ctx) {
-        // Unlocking Web Audio on iOS needs a sound started inside a gesture.
-        try {
-            const b = ctx.createBuffer(1, 1, 22050);
-            const n = ctx.createBufferSource();
-            n.buffer = b; n.connect(ctx.destination); n.start(0);
-        } catch (e) {}
-        resumeReelAudio();
-    }
-    if (elAudio.on) {
-        while (videoPool.length < VIDEO_POOL_SIZE) videoPool.push(createPooledVideoElement());
-        blessAudioElements();
-    }
-    if (videoPoolBlessed) return;
-    videoPoolBlessed = true;
-    while (videoPool.length < VIDEO_POOL_SIZE) videoPool.push(createPooledVideoElement());
-    videoPool.forEach(v => {
-        // The active reel is handled by the tap's own play/pause toggle, which
-        // blesses it too - touching it here would race that toggle.
-        if (!v.paused || pooledVideoAssignedIndex(v) === currentIndex) return;
-        const hadSrc = v.hasAttribute('src');
-        const wasMuted = v.muted;
-        v.muted = true;
-        const p = v.play();
-        if (p && p.then) {
-            p.then(() => {
-                const idx = pooledVideoAssignedIndex(v);
-                if (idx !== currentIndex || reelPauseStates[idx]) v.pause();
-                v.muted = idx === currentIndex ? isAppMuted : wasMuted;
-            }).catch(() => { v.muted = wasMuted; });
-        }
-        if (!hadSrc) { try { v.pause(); } catch (e) {} }
-    });
-}
-
-// Decodes the first frame of a neighbouring reel ahead of time. iOS largely
-// ignores preload="auto", so without this the next reel shows black and only
-// starts fetching/decoding when you land on it - the "starts late" feeling.
-// A muted play() immediately followed by pause() forces the decoder to
-// buffer and paint frame 0, so the swipe reveals a ready picture and play()
-// is near-instant.
-function warmUpVideo(video) {
-    if (!video || !video.src) return;
-    if (video.dataset.warmedSrc === video.src) return;
-    video.dataset.warmedSrc = video.src;
-    if (video.readyState >= 2) return;
-    const assigned = pooledVideoAssignedIndex(video);
-    video.muted = true;
-    const p = video.play();
-    if (p && p.then) {
-        p.then(() => {
-            if (pooledVideoAssignedIndex(video) !== assigned) return;
-            if (assigned !== currentIndex) {
-                video.pause();
-                if (video.currentTime > 0) { try { video.currentTime = 0; } catch (e) {} markLegitSeek(video); }
-            }
-        }).catch(() => {});
-    }
-}
-
 let activeTargetIndex = -1;
-let playWatchdogTimer = null;
 
-// Play active video card, pause all others, and pre-buffer nearby cards for 0ms scroll delay.
-// IMPORTANT: this only ever touches the active index +/- 1 (via loadedVideoWindow), never
-// every imported clip - that's what keeps this O(1) regardless of whether you've imported
-// 1 clip or 500.
+function getActiveReelVideo() { return ReelPlayer.activeVideo(); }
+function getLoadedIndices() { return ReelPlayer.indices(); }
+
+// Make `index` the active reel: reset per-reel UI state, then tell ReelPlayer
+// (which loads index-1..index+1, plays this one and keeps the rest decoded & paused).
 function playActiveVideo(index) {
-    const feedData = getActiveFeed();
     updateDefinitionMaxWidths(index);
     activeTargetIndex = index;
 
-
-
-    // Scrolling to a (new) reel always resets speed back to normal, whether or
-    // not it was locked at 2x - pausing never does this, only navigation does.
+    // Navigating to a (new) reel always resets speed back to normal.
     cancelActiveHold();
     speedLocked = false;
     hideAllSpeedDisclaimers();
-    const activeCardForSpeed = getCardEl(index);
-    const activeVideoForSpeed = activeCardForSpeed ? activeCardForSpeed.querySelector('.reel-video') : null;
-    // Only touch the rate when it actually changed - each write arms the
-    // phantom-seek guard and can make iOS re-buffer.
-    if (activeVideoForSpeed && activeVideoForSpeed.playbackRate !== 1) setPlaybackRate(activeVideoForSpeed, 1);
-    const newWindow = new Set();
-    for (let d = -1; d <= 1; d++) {
-        const i = index + d;
-        if (i >= 0 && i < feedData.length) newWindow.add(i);
-    }
 
-    // STEP 1: Return any videos that have left the virtual window back to the pool
-    // (paused, muted, unloaded, detached) so they're free for reuse elsewhere.
-    loadedVideoWindow.forEach(i => {
-        if (newWindow.has(i)) return;
-        detachVideoFromCard(i);
-        updatePlayIconVisibility(i);
-    });
-
-    // STEP 2: Immediately lock & mute every other video still inside the window to
-    // prevent any audio leak before the active reel's play() promise resolves.
-    newWindow.forEach(i => {
-        if (i === index) return;
-        const video = cardVideoMap.get(i);
-        if (video) {
-            video.muted = true;
-            if (!video.paused) video.pause();
-        }
-    });
-
-    // STEP 3: Load/manage the virtual window (active reel + immediate neighbors)
-    newWindow.forEach(idx => {
-        const video = attachVideoToCard(idx);
-        if (!video) return;
-
-        const dataSrc = video.getAttribute('data-src') || (feedData[idx] ? (feedData[idx].videoSrc || `videos/${feedData[idx].word}.mp4`) : '');
-        if (dataSrc && (!video.src || video.src === '' || !video.src.includes(encodeURI(dataSrc)))) {
-            video.src = dataSrc;
-            video.load();
-        }
-        if (video.src) { prefetchReelAudio(video.src); applyNativeMute(video); }
-
-        if (idx === index) {
-            // ACTIVE REEL
-            video.preload = 'auto';
-            video.volume = 1.0;
-
-            // Restore saved playback position (e.g. when returning from
-            // home/search to a paused reel) so it resumes from the exact
-            // frame the user left off, not from the beginning.
-            if (reelSavedTimes[idx] !== undefined) {
-                try { video.currentTime = reelSavedTimes[idx]; } catch (e) {}
-                markLegitSeek(video);
-                delete reelSavedTimes[idx];
-            }
-
-            if (reelPauseStates[index]) {
-                if (!video.paused) video.pause();
-                video.muted = isAppMuted;
-                updatePlayIconVisibility(idx);
-            } else {
-                // Reset position ONLY if ended
-                if (video.ended) {
-                    try { video.currentTime = 0; } catch (e) {}
-                    markLegitSeek(video);
-                }
-                // Single unmuted play() (pooled elements were blessed on the
-                // first tap, so this is allowed even from a scroll callback).
-                startReelPlayback(video, idx);
-                updatePlayIconVisibility(idx);
-            }
-        } else {
-            // ADJACENT PREBUFFERED REELS (index - 1, index + 1): rewind and
-            // pre-decode their first frame so the next swipe is instant.
-            video.preload = 'auto';
-            video.muted = true;
-            if (!video.paused) video.pause();
-            if (video.currentTime > 0 && reelSavedTimes[idx] === undefined) {
-                try { video.currentTime = 0; } catch (e) {}
-                markLegitSeek(video);
-            }
-            warmUpVideo(video);
-            updatePlayIconVisibility(idx);
-        }
-    });
-
-    loadedVideoWindow = newWindow;
-    // Decode soundtracks one further out so a fast double-swipe never lands on
-    // a clip whose sound is still decoding (that falls back to the flaky path).
-    for (const d of [-2, 2]) {
-        const w = feedData[index + d];
-        if (w) prefetchReelAudio(w.videoSrc || `videos/${w.word}.mp4`);
-    }
+    const resumeAt = reelSavedTimes[index];
+    delete reelSavedTimes[index];
+    ReelPlayer.setActive(index, { paused: !!reelPauseStates[index], muted: isAppMuted, resumeAt });
+    loadedVideoWindow = new Set(ReelPlayer.indices());
     updateAllPlayIconVisibilities();
-    localStorage.setItem('gre_reels_index', index);
-
-    // SELF-HEALING WATCHDOG: fast/flicked scrolling can occasionally interrupt a
-    // play() promise (AbortError) right as the target settles, leaving the video
-    // silently paused with no play icon shown and no way to resume except a manual
-    // tap. Verify shortly after that the settled active video is actually playing;
-    // if it isn't (and the user didn't explicitly pause it), retry automatically.
-    if (playWatchdogTimer) clearTimeout(playWatchdogTimer);
-    playWatchdogTimer = setTimeout(() => {
-        playWatchdogTimer = null;
-        if (index !== currentIndex || index !== activeTargetIndex || commentsOpen) return;
-        if (reelPauseStates[index]) return;
-        const video = cardVideoMap.get(index);
-        if (video && video.paused && video.src) startReelPlayback(video, index);
-        updatePlayIconVisibility(index);
-    }, 400);
 }
 
 // Click to play/pause functionality
@@ -2071,11 +1213,7 @@ function computeLiveSpeedForGesture() {
 
 function applySpeedGestureVisuals(index) {
     const card = getCardEl(index);
-    const video = card ? card.querySelector('.reel-video') : null;
-    if (video) {
-        // preservesPitch is already set once in createPooledVideoElement.
-        setPlaybackRate(video, computeLiveSpeedForGesture());
-    }
+    if (index === ReelPlayer.activeIndex()) ReelPlayer.setRate(computeLiveSpeedForGesture());
     setSpeedDisclaimer(index, {
         mode: speedGestureLockAtStart ? 'unlock' : 'lock',
         crossed: speedGestureCrossed
@@ -2137,14 +1275,13 @@ function cancelActiveHold() {
     const zone = holdZone;
     const card = getCardEl(idx);
     if (card) setCardHoldUIHidden(card, false);
-    const video = card ? card.querySelector('.reel-video') : null;
     if (zone === 'speed') {
         setSpeedDisclaimer(idx, null);
-        setPlaybackRate(video, speedLocked ? 2 : 1);
-    } else if (zone === 'pause' && video && !holdPauseWasAlreadyPaused && !reelPauseStates[idx]) {
-        // A hold-to-pause got interrupted before a normal release - restore
-        // playback since the user never explicitly paused this reel.
-        startReelPlayback(video, idx);
+        ReelPlayer.setRate(speedLocked ? 2 : 1);
+    } else if (zone === 'pause') {
+        // A hold-to-pause got interrupted - release the hold; the user's own
+        // pause state (if any) is untouched.
+        ReelPlayer.setHold(false);
     }
     holdActive = false;
     holdIndex = -1;
@@ -2157,11 +1294,7 @@ function triggerHoldPause(index) {
     holdTriggered = true;
     const card = getCardEl(index);
     if (!card) return;
-    const video = card.querySelector('.reel-video');
-    // Real pause (rate=0 freezing desyncs audio on iOS - see togglePlayPauseSoft).
-    if (!holdPauseWasAlreadyPaused && video) {
-        video.pause();
-    }
+    if (!holdPauseWasAlreadyPaused) ReelPlayer.setHold(true);
     setCardHoldUIHidden(card, true);
 }
 
@@ -2249,27 +1382,26 @@ function resolveHoldGesture(index) {
 
         setCardHoldUIHidden(card, false);
         setSpeedDisclaimer(index, null);
-        const video = card ? card.querySelector('.reel-video') : null;
 
         if (!lockAtStart) {
             // Lock-direction gesture: was 2x for the whole hold either way.
             if (crossed) {
                 speedLocked = true;
-                setPlaybackRate(video, 2);
+                ReelPlayer.setRate(2);
                 showSpeedToast('Locked at 2x speed');
             } else {
                 speedLocked = false;
-                setPlaybackRate(video, 1);
+                ReelPlayer.setRate(1);
             }
         } else {
             // Unlock-direction gesture: live-previewed 1x once crossed.
             if (crossed) {
                 speedLocked = false;
-                setPlaybackRate(video, 1);
+                ReelPlayer.setRate(1);
                 showSpeedToast('Back to normal speed');
             } else {
                 speedLocked = true;
-                setPlaybackRate(video, 2);
+                ReelPlayer.setRate(2);
             }
         }
         return true; // an engaged hold always fully resolves - no tap fallback
@@ -2278,10 +1410,7 @@ function resolveHoldGesture(index) {
     // zone === 'pause'
     if (triggered) {
         if (card) setCardHoldUIHidden(card, false);
-        const video = card ? card.querySelector('.reel-video') : null;
-        if (!wasAlreadyPaused && video) {
-            startReelPlayback(video, index); // runs inside pointerup = user gesture, so sound is kept
-        }
+        if (!wasAlreadyPaused) ReelPlayer.setHold(false);
         return true; // a genuine hold already fired - don't also run a tap
     }
 
@@ -2485,9 +1614,7 @@ function openShowIMDB(e, showName) {
             // When user taps Cancel (or closes modal), mark reel as explicitly paused and display play icon overlay!
             if (!userAccepted) {
                 reelPauseStates[currentIndex] = true;
-                if (video) {
-                    video.pause();
-                }
+                ReelPlayer.setUserPaused(true);
                 updatePlayIconVisibility(currentIndex);
             }
 
@@ -2621,62 +1748,66 @@ function getResumeIndex(requestedIndex) {
 }
 
 let isProgrammaticScroll = false;
-let reelsObserver = null;
 
-// IntersectionObserver feed scroll engine for Instagram/TikTok grade feed stability
+// Scroll-driven active reel. The feed is native scroll-snap (smooth, momentum,
+// iOS-native feel); we just read its position every frame. The moment the next
+// clip is more than half on screen it becomes the active one - no observer
+// thresholds, no settle timers. During a fast fling (more than ~8% of a page per
+// frame) we wait until the scroll calms down so we don't start every clip we
+// whizz past.
+let feedScrollRaf = 0;
+let feedSettleTimer = null;
+let lastFeedScrollTop = 0;
+let lastHydrateCandidate = -1;
+
+function commitActiveReel(idx) {
+    if (idx === currentIndex) return;
+    if (commentsOpen) closeComments();
+    updateSavedReelIndex(idx);
+    reelPauseStates[idx] = false;
+    playActiveVideo(idx);
+}
+
+function evaluateFeedScroll() {
+    feedScrollRaf = 0;
+    const feed = document.getElementById('reels-feed');
+    if (!feed || isProgrammaticScroll || feed.classList.contains('hidden')) return;
+    const h = feed.clientHeight;
+    const count = getActiveFeed().length;
+    if (!h || !count) return;
+    const top = feed.scrollTop;
+    const cand = Math.max(0, Math.min(count - 1, Math.round(top / h)));
+    const speed = Math.abs(top - lastFeedScrollTop);
+    lastFeedScrollTop = top;
+
+    if (cand !== lastHydrateCandidate) {
+        lastHydrateCandidate = cand;
+        hydrateWindow(cand); // cheap: swaps a couple of placeholders at the window edge
+    }
+    if (feedSettleTimer) { clearTimeout(feedSettleTimer); feedSettleTimer = null; }
+    if (cand === currentIndex) return;
+
+    if (speed <= h * 0.08) {
+        commitActiveReel(cand);
+    } else {
+        feedSettleTimer = setTimeout(() => {
+            feedSettleTimer = null;
+            const f = document.getElementById('reels-feed');
+            if (!f || isProgrammaticScroll || f.classList.contains('hidden') || !f.clientHeight) return;
+            const c = Math.max(0, Math.min(getActiveFeed().length - 1, Math.round(f.scrollTop / f.clientHeight)));
+            hydrateWindow(c);
+            commitActiveReel(c);
+        }, 80);
+    }
+}
+
 function setupScrollListener() {
     const feed = document.getElementById('reels-feed');
-    if (!feed) return;
-
-    if (reelsObserver) {
-        reelsObserver.disconnect();
-        reelsObserver = null;
-    }
-
-    const observerOptions = {
-        root: feed,
-        threshold: 0.65 // Card must be 65% visible in viewport to trigger active reel change
-    };
-
-    reelsObserver = new IntersectionObserver((entries) => {
-        if (isProgrammaticScroll || feed.classList.contains('hidden') || feed.offsetHeight === 0) return;
-
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                const card = entry.target;
-                const idx = parseInt(card.dataset.index, 10);
-                const feedData = getActiveFeed();
-                if (!isNaN(idx) && idx >= 0 && idx < feedData.length && idx !== currentIndex) {
-                    // Hydrate immediately (not debounced): this only ever swaps a
-                    // couple of placeholder<->full cards near the edge of the
-                    // window, so it's cheap regardless of scroll speed, and it's
-                    // what keeps the card's buttons/word/def already in place
-                    // (instead of teleporting in) by the time it's visible.
-                    hydrateWindow(idx);
-
-                    // Close the comments drawer right away (cheap: touches a single card),
-                    // but debounce the actual video switch below so that flicking quickly
-                    // past several reels doesn't fire an overlapping play()/pause() call
-                    // for every intermediate card - only the reel the scroll actually
-                    // settles on ends up calling play(). This is what prevents a reel
-                    // from landing paused (needing a manual tap) after a fast swipe.
-                    if (commentsOpen) closeComments();
-
-                    if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
-                    scrollSettleTimer = setTimeout(() => {
-                        scrollSettleTimer = null;
-                        if (idx === currentIndex) return;
-                        updateSavedReelIndex(idx);
-                        reelPauseStates[idx] = false;
-                        playActiveVideo(idx);
-                    }, SCROLL_SETTLE_DELAY);
-                }
-            }
-        });
-    }, observerOptions);
-
-    const cards = feed.querySelectorAll('.reel-card');
-    cards.forEach(card => reelsObserver.observe(card));
+    if (!feed || feed._scrollBound) return;
+    feed._scrollBound = true;
+    feed.addEventListener('scroll', () => {
+        if (!feedScrollRaf) feedScrollRaf = requestAnimationFrame(evaluateFeedScroll);
+    }, { passive: true });
 }
 
 // State Accessors (likes, bookmarks, learned) using local storage with debounce lock & key normalization
@@ -4502,11 +3633,6 @@ function updateHomeStats() {
     if (pctEl) pctEl.textContent = totalWords > 0 ? `${pct}% learned` : 'Import clips to begin';
     if (fillEl) fillEl.style.width = pct + '%';
 
-    // Warm the soundtracks the user is most likely to open first.
-    try {
-        const wi = findWotdClipIndex();
-        [wi, 0, 1].forEach(i => { const w = appData[i]; if (i >= 0 && w) prefetchReelAudio(w.videoSrc || `videos/${w.word}.mp4`); });
-    } catch (e) {}
     // Re-pick when clips were imported and today's word has none yet.
     if (!homeWotdRendered || (appData.length && findWotdClipIndex() < 0)) renderHomeWordOfDay(false);
     else updateWotdPlayButton();
@@ -5023,13 +4149,7 @@ function handleLocalClipsSelected(fileList) {
         setImportProgress(60);
 
         const targetCard = getCardEl(targetReelIndex);
-        const video = targetCard ? attachVideoToCard(targetReelIndex) : null;
-        if (video) {
-            const w = appData[targetReelIndex];
-            const videoSrc = video.getAttribute('data-src') || (w ? (w.videoSrc || `videos/${w.word}.mp4`) : '');
-            if (videoSrc) video.src = videoSrc;
-            loadedVideoWindow.add(targetReelIndex);
-        }
+        const video = targetCard ? ReelPlayer.prepare(targetReelIndex) : null;
 
         let isCompleted = false;
         const completeImportAndShow = () => {
@@ -5051,9 +4171,6 @@ function handleLocalClipsSelected(fileList) {
         };
 
         if (video) {
-            video.preload = 'auto';
-            video.load();
-
             if (video.readyState >= 3) {
                 setImportProgress(85);
                 setTimeout(completeImportAndShow, 400);
@@ -5163,19 +4280,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // Helper to pause all video elements
 function pauseAllVideos() {
-    // Kill the self-healing watchdog so it can't restart playback after we pause
-    if (playWatchdogTimer) {
-        clearTimeout(playWatchdogTimer);
-        playWatchdogTimer = null;
-    }
-    // Pause every video still tracked in the map — covers the loaded window,
-    // the current index, and any orphans that slipped through.
-    cardVideoMap.forEach((v) => {
-        if (v && !v.paused) v.pause();
-    });
-    [...loadedVideoWindow, currentIndex].forEach(idx => {
-        updatePlayIconVisibility(idx);
-    });
+    if (feedSettleTimer) { clearTimeout(feedSettleTimer); feedSettleTimer = null; }
+    ReelPlayer.suspend();
+    [...ReelPlayer.indices(), currentIndex].forEach(idx => updatePlayIconVisibility(idx));
 }
 
 // Initialize on page load

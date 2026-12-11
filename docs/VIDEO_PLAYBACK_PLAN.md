@@ -130,3 +130,18 @@ Replace scroll-snap + IntersectionObserver with how native feeds work:
 | 6 Verify | ongoing | each phase |
 
 **What I need from you:** after Phase 0 ships, one 2-minute test on your iPhone and the copied log pasted back. Tell me too whether your clips come from the Photos app, the Files app, or the `videos/` folder.
+
+## Status (2026-12-11): redesign shipped
+
+Phases 2 and 3 were implemented in a simpler form than planned:
+
+- `player.js` (`ReelPlayer`) is the only code that touches reel `<video>` elements.
+  Callers state what they WANT (active clip, user-paused, hold, rate, muted); one
+  idempotent `reconcile()` applies it, so tap spam can never desync.
+- The feed stays native scroll-snap; the active clip is derived from scroll position
+  every frame (switches as soon as the next clip is >50% visible; waits for the scroll
+  to calm only during a fast fling).
+- Removed: Web Audio and hidden-`<audio>` soundtrack engines, logical-mute override,
+  watchdog, phantom-seek guard, IntersectionObserver + settle timer, soft pause.
+- `?keeper=0` disables the inaudible looping track that keeps iOS's audio output open,
+  for A/B testing. `?debug=1` shows the wanted state next to the element state.

@@ -54,7 +54,7 @@
     if (n === 'touchend') { lastRelease = performance.now(); reported = false; }
   }, true));
   setInterval(() => {
-    const v = typeof getActiveReelVideo === 'function' ? getActiveReelVideo() : null;
+    const v = window.ReelPlayer ? ReelPlayer.activeVideo() : null;
     if (!v || !v.requestVideoFrameCallback || v._dbgVfc) return;
     v._dbgVfc = true;
     v.requestVideoFrameCallback(() => {
@@ -83,21 +83,15 @@
     };
     document.body.append(el, btn);
     setInterval(() => {
-      const v = typeof getActiveReelVideo === 'function' ? getActiveReelVideo() : null;
-      let src = 'none';
-      if (v && typeof elAudio !== 'undefined' && elAudio.on) {
-        const au = v._aud;
-        src = !au ? 'NO-ELEMENT' : au._failed ? 'FAILED(native)' : (reelAudio.nodeVideo === v && !au.paused) ? 'AUDIO-EL playing' : engineOwnsAudio(v) ? 'audio-el idle' : 'loading(native) rs=' + au.readyState;
-      } else if (v && typeof reelAudio !== 'undefined') {
-        const buf = reelAudio.buffers.get(v.src);
-        src = (reelAudio.nodeVideo === v && reelAudio.node) ? 'ENGINE' : (buf && typeof buf === 'object') ? 'engine-idle' : (buf === 'pending' ? 'decoding(native)' : buf === 'none' ? 'FAILED(native)' : 'native');
-      }
+      const st = window.ReelPlayer ? ReelPlayer.debug() : null;
+      const v = window.ReelPlayer ? ReelPlayer.activeVideo() : null;
       el.textContent = v
         ? 'reel #' + idxOf(v) + (v.paused ? ' PAUSED' : ' playing') + '  t=' + v.currentTime.toFixed(2) + '\n' +
           'ready=' + v.readyState + ' net=' + v.networkState + ' rate=' + v.playbackRate + '\n' +
           v.videoWidth + 'x' + v.videoHeight + ' dur=' + (v.duration || 0).toFixed(1) + '\n' +
-          'audio: ' + src + (reelAudio.ctx ? ' ctx=' + reelAudio.ctx.state : ' (no WebAudio)') + '\n' +
-          'logicalMuted=' + v.muted + ' release->frame ' + hud.last
+          'want: ' + (st.want.userPaused ? 'PAUSE ' : st.want.hold ? 'HOLD ' : 'PLAY ') + 'x' + st.want.rate + (st.want.muted ? ' muted' : ' sound') + '\n' +
+          'native muted=' + v.muted + (st.video && st.video.forcedMuted ? ' (forced)' : '') + ' keeper=' + st.keeper + '\n' +
+          'slots=' + st.slots.join(',') + ' release->frame ' + hud.last
         : 'no active reel';
     }, 250);
   }
