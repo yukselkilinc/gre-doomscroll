@@ -593,7 +593,7 @@ function renderReelsFeed(targetIndex) {
             reelSavedTimes[idx] = t;
         }
     });
-    ReelPlayer.releaseAll();
+    ReelPlayer.parkAll();
     feed.innerHTML = '';
     allCardEls = new Array(feedData.length);
     loadedVideoWindow = new Set();
@@ -3990,6 +3990,21 @@ function setImportProgress(percent) {
     if (bar) bar.style.width = `${Math.min(100, Math.max(0, percent))}%`;
 }
 
+// Copies a picked clip into memory. Files picked from the iOS Files app are read
+// lazily from disk through the file provider, which makes every seek (including
+// the loop restart every few seconds) stall for 0.1-1s. A memory-backed Blob
+// seeks instantly.
+async function clipToMemoryUrl(file) {
+    try {
+        const buf = await file.arrayBuffer();
+        const name = String(file.name || '').toLowerCase();
+        const type = file.type || (/\.(mov|qt)$/.test(name) ? 'video/quicktime' : /\.webm$/.test(name) ? 'video/webm' : 'video/mp4');
+        return URL.createObjectURL(new Blob([buf], { type }));
+    } catch (e) {
+        return URL.createObjectURL(file);
+    }
+}
+
 function handleLocalClipsSelected(fileList) {
     const input = document.getElementById('import-clips-input');
     const rawFiles = Array.from(fileList || []);
@@ -4084,13 +4099,21 @@ function handleLocalClipsSelected(fileList) {
     showImportLoading(true);
     setImportProgress(20);
 
-    setTimeout(() => {
+    setTimeout(async () => {
         const existingWords = new Set(appData.map(w => (w.word || '').toLowerCase()));
         const addedBatchWords = new Set();
 
         const newEntries = [];
         const unmatched = [];
         const duplicates = [];
+
+        const memUrls = new Map();
+        let loaded = 0;
+        await Promise.all(files.map(async (f) => {
+            memUrls.set(f, await clipToMemoryUrl(f));
+            loaded++;
+            setImportProgress(20 + Math.round(40 * loaded / files.length));
+        }));
 
         files.forEach(file => {
             const match = findWordEntryByFilename(file.name);
@@ -4111,7 +4134,7 @@ function handleLocalClipsSelected(fileList) {
             existingWords.add(wordLower);
             newEntries.push({
                 ...match,
-                videoSrc: URL.createObjectURL(file)
+                videoSrc: memUrls.get(file) || URL.createObjectURL(file)
             });
         });
 

@@ -30,29 +30,47 @@
      play() reopens it (150-700ms of silence/lag). An inaudible looping <audio>
      keeps it open. Disable with ?keeper=0 to A/B test. */
   let keeper = null;
+  let keeperIdx = 0;
+  const KEEPER_KINDS = ['blob', 'data'];
+  function keeperSrc(kind) {
+    const rate = 22050, n = rate * 2;           // 1s of 16-bit mono silence
+    const buf = new Uint8Array(44 + n);
+    const dv = new DataView(buf.buffer);
+    const w = (o, t) => { for (let i = 0; i < t.length; i++) buf[o + i] = t.charCodeAt(i); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVEfmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true); dv.setUint32(28, rate * 2, true);
+    dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); w(36, 'data'); dv.setUint32(40, n, true);
+    if (kind === 'blob') return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    let bin = ''; for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    return 'data:audio/wav;base64,' + btoa(bin);
+  }
+  function keeperFailed(why) {
+    dbg('keeper failed (' + KEEPER_KINDS[keeperIdx] + '): ' + why);
+    keeper = null; keeperIdx++;
+    if (keeperIdx < KEEPER_KINDS.length) ensureKeeper();
+  }
   function ensureKeeper() {
-    if (!KEEPER_ON) return;
+    if (!KEEPER_ON || keeperIdx >= KEEPER_KINDS.length) return;
     try {
       if (!keeper) {
-        const rate = 8000, n = rate;
-        const buf = new Uint8Array(44 + n);
-        const dv = new DataView(buf.buffer);
-        const w = (o, t) => { for (let i = 0; i < t.length; i++) buf[o + i] = t.charCodeAt(i); };
-        w(0, 'RIFF'); dv.setUint32(4, 36 + n, true); w(8, 'WAVEfmt ');
-        dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-        dv.setUint32(24, rate, true); dv.setUint32(28, rate, true);
-        dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); w(36, 'data'); dv.setUint32(40, n, true);
-        buf.fill(128, 44);
-        keeper = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
-        keeper.loop = true; keeper.preload = 'auto'; keeper.setAttribute('playsinline', '');
-        keeper.addEventListener('play', () => dbg('keeper play'));
-        keeper.addEventListener('pause', () => dbg('keeper pause'));
+        const a = new Audio(keeperSrc(KEEPER_KINDS[keeperIdx]));
+        a.loop = true; a.preload = 'auto'; a.setAttribute('playsinline', '');
+        a.addEventListener('play', () => dbg('keeper play (' + KEEPER_KINDS[keeperIdx] + ')'));
+        a.addEventListener('pause', () => dbg('keeper pause'));
+        a.addEventListener('error', () => { if (keeper === a) keeperFailed('error code ' + (a.error && a.error.code)); });
+        keeper = a;
       }
       if (keeper.paused && document.visibilityState === 'visible') {
-        const p = keeper.play();
-        if (p && p.catch) p.catch((e) => dbg('keeper refused ' + (e && e.name)));
+        const a = keeper;
+        const p = a.play();
+        if (p && p.catch) p.catch((e) => {
+          if (keeper !== a) return;
+          if (e && e.name === 'NotSupportedError') keeperFailed('NotSupportedError');
+          else dbg('keeper refused ' + (e && e.name));
+        });
       }
-    } catch (e) { dbg('keeper error ' + e); }
+    } catch (e) { keeperFailed(String(e)); }
   }
 
   /* ---------- elements ---------- */
@@ -86,18 +104,24 @@
     let s = slots.get(idx);
     const container = host.container(idx);
     if (!container) return null;
+    const wantSrc = host.src(idx);
     if (s && s.video.parentNode === container) return s;
+    if (s && s.src === wantSrc && s.video.getAttribute('src')) {   // parked: keep what is already loaded
+      const ov = container.querySelector('.play-pause-overlay');
+      if (ov) container.insertBefore(s.video, ov); else container.appendChild(s.video);
+      try { host.onAttach(s.video); } catch (e) {}
+      return s;
+    }
     if (s) release(idx);
     const v = acquire();
     if (!v) return null;
-    s = { idx, video: v, warm: 'none', forcedMuted: false, playFailed: false, heals: [], guard: null };
+    s = { idx, video: v, src: wantSrc, warm: 'none', forcedMuted: false, playFailed: false, heals: [], guard: null };
     v._slot = s;
     v.dataset.assignedIndex = String(idx);
     v.muted = true;
     v.playbackRate = 1;
-    const src = host.src(idx);
-    v.setAttribute('data-src', src);
-    v.src = src;
+    v.setAttribute('data-src', wantSrc);
+    v.src = wantSrc;
     v.preload = 'auto';
     const overlay = container.querySelector('.play-pause-overlay');
     if (overlay) container.insertBefore(v, overlay); else container.appendChild(v);
@@ -168,7 +192,11 @@
     if (!v.muted) v.muted = true;
     if (s.warm === 'none') {
       if (v.readyState >= 2) { s.warm = 'done'; }
-      else { s.warm = 'running'; startPlay(s, 'warm'); return; }
+      else {
+        const a = slots.get(want.active);                // never compete with the clip that is starting
+        if (a && a !== s && a.video.isConnected && a.video.readyState < 3 && !want.userPaused) return;
+        s.warm = 'running'; startPlay(s, 'warm'); return;
+      }
     }
     if (s.warm === 'running') return;          // let it decode its first frame
     if (!v.paused) v.pause();
@@ -176,6 +204,7 @@
 
   function reconcile() {
     slots.forEach((s, idx) => {
+      if (!s.video.isConnected) return;               // parked while the feed is rebuilt
       if (idx === want.active && !want.suspended) applyActive(s);
       else applyIdle(s);
     });
@@ -193,6 +222,7 @@
     const s = v._slot;
     if (!s) return;
     if (type === 'playing' && s.warm === 'running') finishWarm(s);
+    if ((type === 'canplay' || type === 'playing') && s.idx === want.active) reconcile();   // start neighbour warm-up
     if (type === 'timeupdate') {
       if (s.warm === 'running' && v.currentTime > 0.02) finishWarm(s);
       if (s.guard && performance.now() < s.guard.until && v.currentTime > s.guard.t) s.guard.t = v.currentTime;
@@ -248,6 +278,16 @@
     setMuted(m) { want.muted = !!m; reconcile(); },
     suspend() { want.suspended = true; reconcile(); },
     reconcile,
+    // The feed DOM is being rebuilt: pause, detach, but keep the loaded clips for reuse.
+    parkAll() {
+      want.suspended = true;
+      slots.forEach((s, idx) => {
+        const v = s.video;
+        if (v.currentTime > 0.05) saved[idx] = v.currentTime;
+        try { v.pause(); } catch (e) {}
+        if (v.parentNode) v.parentNode.removeChild(v);
+      });
+    },
     releaseAll() { Array.from(slots.keys()).forEach((i) => { release(i); }); },
     release,
     // Load a clip's video without playing it (used by the import flow).
@@ -285,7 +325,7 @@
       const v = s && s.video;
       return {
         want: Object.assign({}, want),
-        keeper: keeper ? (keeper.paused ? 'paused' : 'playing') : (KEEPER_ON ? 'none' : 'off'),
+        keeper: !KEEPER_ON ? 'off' : keeperIdx >= KEEPER_KINDS.length ? 'unsupported' : keeper ? (keeper.paused ? 'paused' : 'playing') : 'none',
         slots: Array.from(slots.keys()),
         video: v ? { paused: v.paused, t: v.currentTime, rs: v.readyState, rate: v.playbackRate, muted: v.muted,
                      forcedMuted: s.forcedMuted, failed: s.playFailed } : null
